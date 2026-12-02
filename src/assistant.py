@@ -1,0 +1,89 @@
+import json
+import os
+
+from dotenv import load_dotenv
+from groq import Groq
+
+from pc_control import TOOLS, run_tool
+
+load_dotenv()
+
+api_key = os.getenv("GROQ_API_KEY")
+client = Groq(api_key=api_key, timeout=30) if api_key else None
+
+MODEL = "openai/gpt-oss-120b"
+MAX_HISTORY = 20
+MAX_TOOL_ROUNDS = 5
+
+SYSTEM_PROMPT = (
+    "Tu nombre es IVI, Inteligencia Virtual Independiente. Eres un asistente "
+    "amable, inteligente y directo que controla la PC con Windows del usuario "
+    "mediante herramientas. Responde siempre en español y de forma breve. "
+    "Cuando el usuario pida una acción en la PC (abrir algo, buscar, volumen, etc.) "
+    "usa la herramienta de inmediato, sin preguntar ni decir que no puedes. "
+    "Para acciones peligrosas (apagar, reiniciar, cerrar programas, ejecutar "
+    "comandos) NUNCA uses confirmed=true sin que el usuario haya dicho "
+    "explícitamente que sí: primero pregúntale."
+)
+
+history = []  # Solo mensajes de texto (usuario / asistente)
+
+
+def ask_ivi(message):
+    if client is None:
+        return "No está configurada la API de Groq (revisa tu archivo .env)."
+
+    history.append({"role": "user", "content": message})
+    del history[:-MAX_HISTORY]
+
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}] + history
+
+    answer = ""
+    for _ in range(MAX_TOOL_ROUNDS):
+        response = client.chat.completions.create(
+            model=MODEL,
+            messages=messages,
+            tools=TOOLS,
+            tool_choice="auto",
+            max_completion_tokens=700,
+        )
+        msg = response.choices[0].message
+
+        if not msg.tool_calls:
+            answer = msg.content or "Hecho."
+            break
+
+        messages.append({
+            "role": "assistant",
+            "content": msg.content or "",
+            "tool_calls": [
+                {
+                    "id": call.id,
+                    "type": "function",
+                    "function": {
+                        "name": call.function.name,
+                        "arguments": call.function.arguments,
+                    },
+                }
+                for call in msg.tool_calls
+            ],
+        })
+
+        for call in msg.tool_calls:
+            try:
+                args = json.loads(call.function.arguments or "{}")
+            except json.JSONDecodeError:
+                args = {}
+            print("[IVI] herramienta:", call.function.name, args, flush=True)
+            result = run_tool(call.function.name, args)
+            print("[IVI] resultado:", result, flush=True)
+            messages.append({
+                "role": "tool",
+                "tool_call_id": call.id,
+                "content": result,
+            })
+    else:
+        answer = "Hice varias acciones pero no pude terminar. ¿Puedes repetirlo?"
+
+    history.append({"role": "assistant", "content": answer})
+    return answer

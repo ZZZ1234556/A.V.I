@@ -1,0 +1,283 @@
+from PySide6.QtWidgets import (
+    QWidget, QLabel, QPushButton,
+    QVBoxLayout, QHBoxLayout, QLineEdit,
+    QSizeGrip, QPlainTextEdit
+)
+from PySide6.QtCore import Qt, QThread, Signal
+
+
+from assistant import ask_ivi
+
+
+class AIWorker(QThread):
+    finished_response = Signal(str)
+
+    def __init__(self, message):
+        super().__init__()
+        self.message = message
+
+    def run(self):
+        try:
+            response = ask_ivi(self.message)
+        except Exception as error:
+            response = f"Error: {error}"
+
+        self.finished_response.emit(response)
+
+
+class IVIWindow(QWidget):
+
+    def __init__(self):
+        super().__init__()
+
+        self.worker = None
+        self.drag_position = None
+        self.is_maximized = False
+        self.normal_geometry = None
+
+        self.setWindowTitle("IVI")
+        self.resize(380, 300)
+        self.setMinimumSize(280, 220)
+        self.setMaximumSize(1000, 800)
+
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint |
+            Qt.WindowType.WindowStaysOnTopHint
+        )
+
+        self.setStyleSheet("""
+            QWidget {
+                background-color: #0B1220;
+                color: #E0F4FF;
+                font-family: Segoe UI;
+            }
+
+            QLabel#title {
+                color: #67D9FF;
+                font-size: 25px;
+                font-weight: bold;
+            }
+
+            QLabel#status {
+                color: #6E9DB8;
+                font-size: 10px;
+            }
+
+            QLabel#response {
+                color: #C5E8F5;
+                font-size: 12px;
+            }
+
+            QPlainTextEdit {
+                background: #101D2E;
+                border: 1px solid #203B55;
+                border-radius: 9px;
+                padding: 8px;
+                color: #C5E8F5;
+                font-size: 12px;
+            }
+
+            QLineEdit {
+                background: #152438;
+                border: 1px solid #28516D;
+                border-radius: 10px;
+                padding: 10px;
+                color: white;
+            }
+
+            QPushButton {
+                background: #12658A;
+                border: none;
+                border-radius: 8px;
+                padding: 8px;
+                color: white;
+            }
+
+            QPushButton:hover {
+                background: #168AB8;
+            }
+
+            QPushButton:disabled {
+                background: #26394A;
+                color: #8295A5;
+            }
+
+            QPushButton#windowButton {
+                background: #152438;
+                font-size: 15px;
+                padding: 4px;
+            }
+
+            QPushButton#windowButton:hover {
+                background: #28516D;
+            }
+        """)
+
+        # Diseño principal
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(15, 12, 15, 10)
+        layout.setSpacing(10)
+
+        # Barra superior
+        header = QHBoxLayout()
+
+        title = QLabel("I.V.I.")
+        title.setObjectName("title")
+
+        minimize_button = QPushButton("—")
+        minimize_button.setObjectName("windowButton")
+        minimize_button.setFixedSize(30, 28)
+        minimize_button.clicked.connect(self.showMinimized)
+
+        maximize_button = QPushButton("□")
+        maximize_button.setObjectName("windowButton")
+        maximize_button.setFixedSize(30, 28)
+        maximize_button.clicked.connect(self.toggle_maximize)
+
+        close_button = QPushButton("×")
+        close_button.setObjectName("windowButton")
+        close_button.setFixedSize(30, 28)
+        close_button.clicked.connect(self.close)
+
+        header.addWidget(title)
+        header.addStretch()
+        header.addWidget(minimize_button)
+        header.addWidget(maximize_button)
+        header.addWidget(close_button)
+
+        layout.addLayout(header)
+
+        # Estado
+        status = QLabel(
+            "INTELIGENCIA VIRTUAL INDEPENDIENTE"
+        )
+        status.setObjectName("status")
+        layout.addWidget(status)
+
+        # Conversación
+        self.chat = QPlainTextEdit()
+        self.chat.setReadOnly(True)
+        self.chat.setPlainText(
+            "IVI: Sistema iniciado. A tus órdenes."
+        )
+        layout.addWidget(self.chat, 1)
+
+        # Entrada de texto
+        self.input = QLineEdit()
+        self.input.setPlaceholderText("Escribe a IVI...")
+        layout.addWidget(self.input)
+
+        # Botón enviar
+        self.send_button = QPushButton("ENVIAR")
+        layout.addWidget(self.send_button)
+
+        # Control de tamaño
+        grip_layout = QHBoxLayout()
+        grip_layout.addStretch()
+
+        self.size_grip = QSizeGrip(self)
+        grip_layout.addWidget(self.size_grip)
+
+        layout.addLayout(grip_layout)
+
+        self.input.returnPressed.connect(self.respond)
+        self.send_button.clicked.connect(self.respond)
+
+    # Enviar mensaje
+    def respond(self):
+        text = self.input.text().strip()
+
+        if not text:
+            return
+
+        if self.worker is not None and self.worker.isRunning():
+            return
+
+        self.chat.appendPlainText("\nTú: " + text)
+        self.chat.appendPlainText("IVI: Estoy pensando...")
+
+        self.input.clear()
+        self.input.setDisabled(True)
+        self.send_button.setDisabled(True)
+
+        self.worker = AIWorker(text)
+
+        self.worker.finished_response.connect(
+            self.show_response
+        )
+
+        self.worker.start()
+
+    # Mostrar respuesta
+    def show_response(self, response):
+        cursor = self.chat.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+
+        # Sustituir el mensaje de espera (ultimo bloque del chat)
+        cursor.select(cursor.SelectionType.BlockUnderCursor)
+        if cursor.selectedText().strip() == "IVI: Estoy pensando...":
+            cursor.removeSelectedText()
+
+        self.chat.appendPlainText("IVI: " + response)
+        self.chat.verticalScrollBar().setValue(
+            self.chat.verticalScrollBar().maximum()
+        )
+
+        self.input.setDisabled(False)
+        self.send_button.setDisabled(False)
+        self.input.setFocus()
+
+    # Maximizar y restaurar
+    def toggle_maximize(self):
+        if not self.is_maximized:
+            self.normal_geometry = self.geometry()
+
+            screen = self.screen()
+
+            if screen:
+                self.setGeometry(screen.availableGeometry())
+
+            self.is_maximized = True
+
+        else:
+            if self.normal_geometry:
+                self.setGeometry(self.normal_geometry)
+
+            self.is_maximized = False
+
+    # Mover ventana
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.drag_position = (
+                event.globalPosition().toPoint()
+                - self.frameGeometry().topLeft()
+            )
+
+    def mouseMoveEvent(self, event):
+        if (
+            event.buttons() & Qt.MouseButton.LeftButton
+            and self.drag_position is not None
+            and not self.is_maximized
+        ):
+            self.move(
+                event.globalPosition().toPoint()
+                - self.drag_position
+            )
+
+    def mouseReleaseEvent(self, event):
+        self.drag_position = None
+
+    # Posición inicial
+    def show_at_bottom(self):
+        screen = self.screen()
+
+        if screen:
+            area = screen.availableGeometry()
+
+            x = area.right() - self.width() - 20
+            y = area.bottom() - self.height() - 20
+
+            self.move(x, y)
+
+        self.show()
+        self.activateWindow()
