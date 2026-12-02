@@ -3,7 +3,7 @@ REM Ejecutar desde la carpeta raiz del proyecto (la que contiene "src")
 call .venv\Scripts\activate
 pip install -r requirements.txt pyinstaller
 
-pyinstaller --noconsole --onedir --name IVI --paths src ^
+pyinstaller --noconsole --onedir --name AVI --paths src ^
   --exclude-module PySide6.QtWebEngineCore ^
   --exclude-module PySide6.QtWebEngineWidgets ^
   --exclude-module PySide6.QtWebEngineQuick ^
@@ -14,5 +14,5 @@ pyinstaller --noconsole --onedir --name IVI --paths src ^
   src\main.py
 
 echo.
-echo Listo: dist\IVI\IVI.exe
+echo Listo: dist\AVI\AVI.exe
 pause

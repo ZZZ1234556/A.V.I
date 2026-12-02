@@ -1,4 +1,5 @@
 import json
+import os
 
 from groq import Groq
 
@@ -25,7 +26,7 @@ MAX_HISTORY = 20
 MAX_TOOL_ROUNDS = 5
 
 SYSTEM_PROMPT = (
-    "Tu nombre es IVI, Inteligencia Virtual Independiente. Eres un asistente "
+    "Tu nombre es AVI, Asistente Virtual Independiente. Eres un asistente "
     "amable, inteligente y directo que controla la PC con Windows del usuario "
     "mediante herramientas. Responde siempre en español y de forma breve. "
     "Cuando el usuario pida una acción en la PC (abrir algo, buscar, volumen, etc.) "
@@ -37,8 +38,23 @@ SYSTEM_PROMPT = (
 
 history = []  # Solo mensajes de texto (usuario / asistente)
 
+STT_MODEL = "whisper-large-v3-turbo"
 
-def ask_ivi(message):
+
+def transcribe(path):
+    """Pasa un audio (.wav) a texto con Whisper de Groq."""
+    if client is None:
+        raise RuntimeError("Falta tu API key de Groq (engranaje ⚙).")
+    with open(path, "rb") as audio:
+        result = client.audio.transcriptions.create(
+            file=(os.path.basename(path), audio.read()),
+            model=STT_MODEL,
+            language="es",
+        )
+    return (getattr(result, "text", "") or "").strip()
+
+
+def ask_avi(message):
     if client is None:
         return "Falta tu API key de Groq. Pulsa el engranaje ⚙ para configurarla."
 
@@ -83,9 +99,9 @@ def ask_ivi(message):
                 args = json.loads(call.function.arguments or "{}")
             except json.JSONDecodeError:
                 args = {}
-            print("[IVI] herramienta:", call.function.name, args, flush=True)
+            print("[AVI] herramienta:", call.function.name, args, flush=True)
             result = run_tool(call.function.name, args)
-            print("[IVI] resultado:", result, flush=True)
+            print("[AVI] resultado:", result, flush=True)
             messages.append({
                 "role": "tool",
                 "tool_call_id": call.id,

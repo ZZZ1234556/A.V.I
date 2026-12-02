@@ -1,6 +1,7 @@
-"""Configuracion de IVI: se guarda en %APPDATA%\\IVI\\config.json (por usuario)."""
+"""Configuracion de AVI: se guarda en %APPDATA%\\AVI\\config.json (por usuario)."""
 import json
 import os
+import shutil
 from pathlib import Path
 
 DEFAULT_MODEL = "openai/gpt-oss-120b"
@@ -8,9 +9,17 @@ DEFAULT_MODEL = "openai/gpt-oss-120b"
 
 def config_path():
     base = Path(os.getenv("APPDATA") or Path.home())
-    folder = base / "IVI"
+    folder = base / "AVI"
     folder.mkdir(parents=True, exist_ok=True)
-    return folder / "config.json"
+    path = folder / "config.json"
+    # Versiones anteriores guardaban todo en la carpeta "IVI": se copia una sola vez
+    old = base / "IVI" / "config.json"
+    if not path.exists() and old.exists():
+        try:
+            shutil.copy2(old, path)
+        except OSError:
+            pass
+    return path
 
 
 def load():
@@ -50,3 +59,8 @@ def get_voice():
 
 def voice_enabled():
     return bool(load().get("voice_enabled", True))
+
+
+def get_mic():
+    # "" = micrófono predeterminado de Windows
+    return load().get("mic") or ""

@@ -1,3 +1,5 @@
+import os
+
 from PySide6.QtWidgets import (
     QWidget, QLabel, QPushButton,
     QVBoxLayout, QHBoxLayout, QLineEdit,
@@ -6,10 +8,11 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 
 
-from assistant import ask_ivi, reload_client, is_configured
+from assistant import ask_avi, reload_client, is_configured, transcribe
 from settings_dialog import SettingsDialog
 from avatar import AvatarWidget
 from voice import Speaker
+from mic import Recorder
 import config
 
 
@@ -22,24 +25,45 @@ class AIWorker(QThread):
 
     def run(self):
         try:
-            response = ask_ivi(self.message)
+            response = ask_avi(self.message)
         except Exception as error:
             response = f"Error: {error}"
 
         self.finished_response.emit(response)
 
 
-class IVIWindow(QWidget):
+class STTWorker(QThread):
+    text_ready = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, path):
+        super().__init__()
+        self.path = path
+
+    def run(self):
+        try:
+            self.text_ready.emit(transcribe(self.path))
+        except Exception as error:
+            self.failed.emit(str(error))
+        finally:
+            try:
+                os.remove(self.path)
+            except OSError:
+                pass
+
+
+class AVIWindow(QWidget):
 
     def __init__(self):
         super().__init__()
 
         self.worker = None
+        self.stt_worker = None
         self.drag_position = None
         self.is_maximized = False
         self.normal_geometry = None
 
-        self.setWindowTitle("IVI")
+        self.setWindowTitle("AVI")
         self.resize(380, 480)
         self.setMinimumSize(300, 400)
 
@@ -114,6 +138,18 @@ class IVIWindow(QWidget):
             QPushButton#windowButton:hover {
                 background: #28516D;
             }
+
+            QPushButton#micButton {
+                background: #152438;
+                border: 1px solid #28516D;
+                border-radius: 10px;
+                font-size: 15px;
+                padding: 6px;
+            }
+
+            QPushButton#micButton:hover {
+                background: #28516D;
+            }
         """)
 
         # Diseño principal
@@ -124,7 +160,7 @@ class IVIWindow(QWidget):
         # Barra superior
         header = QHBoxLayout()
 
-        title = QLabel("I.V.I.")
+        title = QLabel("A.V.I.")
         title.setObjectName("title")
 
         settings_button = QPushButton("⚙")
@@ -159,7 +195,7 @@ class IVIWindow(QWidget):
 
         # Estado
         status = QLabel(
-            "INTELIGENCIA VIRTUAL INDEPENDIENTE"
+            "ASISTENTE VIRTUAL INDEPENDIENTE"
         )
         status.setObjectName("status")
         layout.addWidget(status)
@@ -177,14 +213,32 @@ class IVIWindow(QWidget):
         self.chat = QPlainTextEdit()
         self.chat.setReadOnly(True)
         self.chat.setPlainText(
-            "IVI: Sistema iniciado. A tus órdenes."
+            "AVI: Sistema iniciado. A tus órdenes."
         )
         layout.addWidget(self.chat, 1)
 
-        # Entrada de texto
+        # Micrófono
+        self.recorder = Recorder(self)
+        self.recorder.recording_changed.connect(self.on_recording_changed)
+        self.recorder.finished.connect(self.on_recording_finished)
+        self.recorder.error.connect(self.on_mic_error)
+
+        # Entrada de texto + botón de micrófono
+        input_row = QHBoxLayout()
+        input_row.setSpacing(6)
+
         self.input = QLineEdit()
-        self.input.setPlaceholderText("Escribe a IVI...")
-        layout.addWidget(self.input)
+        self.input.setPlaceholderText("Escribe a AVI...")
+        input_row.addWidget(self.input, 1)
+
+        self.mic_button = QPushButton("🎤")
+        self.mic_button.setObjectName("micButton")
+        self.mic_button.setFixedSize(42, 40)
+        self.mic_button.setToolTip("Hablar con AVI")
+        self.mic_button.clicked.connect(self.toggle_mic)
+        input_row.addWidget(self.mic_button)
+
+        layout.addLayout(input_row)
 
         # Botón enviar
         self.send_button = QPushButton("ENVIAR")
@@ -231,12 +285,13 @@ class IVIWindow(QWidget):
 
         self.speaker.stop()
         self.chat.appendPlainText("\nTú: " + text)
-        self.chat.appendPlainText("IVI: Estoy pensando...")
+        self.chat.appendPlainText("AVI: Estoy pensando...")
 
         self.avatar.set_state("thinking")
         self.input.clear()
         self.input.setDisabled(True)
         self.send_button.setDisabled(True)
+        self.mic_button.setDisabled(True)
 
         self.worker = AIWorker(text)
 
@@ -253,10 +308,10 @@ class IVIWindow(QWidget):
 
         # Sustituir el mensaje de espera (ultimo bloque del chat)
         cursor.select(cursor.SelectionType.BlockUnderCursor)
-        if cursor.selectedText().strip() == "IVI: Estoy pensando...":
+        if cursor.selectedText().strip() == "AVI: Estoy pensando...":
             cursor.removeSelectedText()
 
-        self.chat.appendPlainText("IVI: " + response)
+        self.chat.appendPlainText("AVI: " + response)
         self.chat.verticalScrollBar().setValue(
             self.chat.verticalScrollBar().maximum()
         )
@@ -267,7 +322,69 @@ class IVIWindow(QWidget):
 
         self.input.setDisabled(False)
         self.send_button.setDisabled(False)
+        self.mic_button.setDisabled(False)
         self.input.setFocus()
+
+    # Micrófono
+    def toggle_mic(self):
+        if self.recorder.is_recording:
+            self.recorder.stop()
+            return
+
+        busy = (
+            (self.worker is not None and self.worker.isRunning())
+            or (self.stt_worker is not None and self.stt_worker.isRunning())
+        )
+        if busy:
+            return
+
+        if not is_configured():
+            self.chat.appendPlainText(
+                "\nIVI: Necesito tu API key de Groq para entender tu voz (⚙)."
+            )
+            return
+
+        self.speaker.stop()  # para que AVI no se escuche a sí misma
+        self.recorder.start()
+
+    def on_recording_changed(self, recording):
+        if recording:
+            self.mic_button.setText("⏹")
+            self.mic_button.setStyleSheet("background: #B3263A;")
+            self.mic_button.setToolTip("Terminar y enviar")
+            self.input.setPlaceholderText("Escuchando... pulsa ⏹ para enviar")
+            self.input.setDisabled(True)
+            self.send_button.setDisabled(True)
+        else:
+            self.mic_button.setText("🎤")
+            self.mic_button.setStyleSheet("")
+            self.mic_button.setToolTip("Hablar con AVI")
+
+    def on_recording_finished(self, path):
+        self.input.setPlaceholderText("Transcribiendo...")
+        self.mic_button.setDisabled(True)
+        self.stt_worker = STTWorker(path)
+        self.stt_worker.text_ready.connect(self.on_transcribed)
+        self.stt_worker.failed.connect(self.on_mic_error)
+        self.stt_worker.start()
+
+    def on_transcribed(self, text):
+        self.restore_input()
+        if not text:
+            self.chat.appendPlainText("\n(No te entendí, intenta de nuevo.)")
+            return
+        self.input.setText(text)
+        self.respond()
+
+    def on_mic_error(self, message):
+        self.restore_input()
+        self.chat.appendPlainText(f"\n(Micrófono: {message[:160]})")
+
+    def restore_input(self):
+        self.input.setDisabled(False)
+        self.send_button.setDisabled(False)
+        self.mic_button.setDisabled(False)
+        self.input.setPlaceholderText("Escribe a AVI...")
 
     # Voz
     def on_speaking_changed(self, speaking):

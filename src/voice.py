@@ -1,4 +1,4 @@
-"""Voz de IVI: genera audio con edge-tts (voces neuronales de Microsoft, gratis)
+"""Voz de AVI: genera audio con edge-tts (voces neuronales de Microsoft, gratis)
 y lo reproduce con Qt. El avatar se anima solo mientras suena el audio."""
 import asyncio
 import os
@@ -41,7 +41,7 @@ class _TTSWorker(QThread):
         try:
             if edge_tts is None:
                 raise RuntimeError("falta instalar edge-tts (pip install edge-tts)")
-            path = str(Path(tempfile.gettempdir()) / f"ivi_{uuid.uuid4().hex}.mp3")
+            path = str(Path(tempfile.gettempdir()) / f"avi_{uuid.uuid4().hex}.mp3")
 
             async def go():
                 await edge_tts.Communicate(self.text, self.voice).save(path)
@@ -69,7 +69,7 @@ class Speaker(QObject):
         self.player.playbackStateChanged.connect(self._on_state)
 
         # Limpia restos de ejecuciones anteriores
-        for old in Path(tempfile.gettempdir()).glob("ivi_*.mp3"):
+        for old in Path(tempfile.gettempdir()).glob("avi_*.mp3"):
             try:
                 old.unlink()
             except OSError:

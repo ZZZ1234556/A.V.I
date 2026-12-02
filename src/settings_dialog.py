@@ -5,6 +5,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt
 
 import config
+from mic import list_microphones
 
 VOICES = [
     ("es-MX-DaliaNeural", "Dalia (México)"),
@@ -28,7 +29,7 @@ MODELS = [
 class SettingsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Configuración de IVI")
+        self.setWindowTitle("Configuración de AVI")
         self.setMinimumWidth(340)
         self.setModal(True)
 
@@ -63,7 +64,7 @@ class SettingsDialog(QDialog):
         self.model_box.setCurrentText(config.get_model())
         layout.addWidget(self.model_box)
 
-        self.voice_on = QCheckBox("IVI habla en voz alta")
+        self.voice_on = QCheckBox("AVI habla en voz alta")
         self.voice_on.setChecked(config.voice_enabled())
         layout.addWidget(self.voice_on)
 
@@ -75,8 +76,17 @@ class SettingsDialog(QDialog):
         self.voice_box.setCurrentIndex(index if index >= 0 else 0)
         layout.addWidget(self.voice_box)
 
+        layout.addWidget(QLabel("Micrófono"))
+        self.mic_box = QComboBox()
+        self.mic_box.addItem("Predeterminado de Windows", "")
+        for mic_id, name in list_microphones():
+            self.mic_box.addItem(name, mic_id)
+        index = self.mic_box.findData(config.get_mic())
+        self.mic_box.setCurrentIndex(index if index >= 0 else 0)
+        layout.addWidget(self.mic_box)
+
         note = QLabel(
-            "La clave se guarda solo en tu PC (%APPDATA%\\IVI), "
+            "La clave se guarda solo en tu PC (%APPDATA%\\AVI), "
             "nunca dentro del programa."
         )
         note.setWordWrap(True)
@@ -100,5 +110,6 @@ class SettingsDialog(QDialog):
             model=self.model_box.currentText().strip() or config.DEFAULT_MODEL,
             voice=self.voice_box.currentData(),
             voice_enabled=self.voice_on.isChecked(),
+            mic=self.mic_box.currentData() or "",
         )
         self.accept()

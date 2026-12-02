@@ -17,7 +17,7 @@ IDLE_BARS = [0.20, 0.38, 0.62, 0.46, 0.82, 0.50, 0.66, 0.36, 0.22]
 
 
 class AvatarWidget(QWidget):
-    """Avatar de IVI: disco con barras de sonido y ondas laterales.
+    """Avatar de AVI: disco con barras de sonido y ondas laterales.
 
     - idle: todo quieto.
     - thinking: solo las ondas laterales palpitan.

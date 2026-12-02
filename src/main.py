@@ -1,15 +1,14 @@
-
 import sys
 
 from PySide6.QtWidgets import QApplication
-from interface import IVIWindow
+from interface import AVIWindow
 
 
 app = QApplication(sys.argv)
 
-app.setApplicationName("IVI")
+app.setApplicationName("AVI")
 
-window = IVIWindow()
+window = AVIWindow()
 window.show_at_bottom()
 
 sys.exit(app.exec())

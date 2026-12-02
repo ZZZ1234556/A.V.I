@@ -2,3 +2,5 @@ PySide6
 groq
 pyautogui
 psutil
+edge-tts
+ 
