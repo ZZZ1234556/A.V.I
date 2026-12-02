@@ -1,12 +1,15 @@
+
 from PySide6.QtWidgets import (
     QWidget, QLabel, QPushButton,
     QVBoxLayout, QHBoxLayout, QLineEdit,
     QSizeGrip, QPlainTextEdit
 )
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 
 
-from assistant import ask_ivi
+from assistant import ask_ivi, reload_client, is_configured
+from settings_dialog import SettingsDialog
+from avatar import AvatarWidget
 
 
 class AIWorker(QThread):
@@ -36,9 +39,8 @@ class IVIWindow(QWidget):
         self.normal_geometry = None
 
         self.setWindowTitle("IVI")
-        self.resize(380, 300)
-        self.setMinimumSize(280, 220)
-        self.setMaximumSize(1000, 800)
+        self.resize(380, 480)
+        self.setMinimumSize(300, 400)
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint |
@@ -124,6 +126,12 @@ class IVIWindow(QWidget):
         title = QLabel("I.V.I.")
         title.setObjectName("title")
 
+        settings_button = QPushButton("⚙")
+        settings_button.setObjectName("windowButton")
+        settings_button.setFixedSize(30, 28)
+        settings_button.setToolTip("Configuración")
+        settings_button.clicked.connect(self.open_settings)
+
         minimize_button = QPushButton("—")
         minimize_button.setObjectName("windowButton")
         minimize_button.setFixedSize(30, 28)
@@ -141,6 +149,7 @@ class IVIWindow(QWidget):
 
         header.addWidget(title)
         header.addStretch()
+        header.addWidget(settings_button)
         header.addWidget(minimize_button)
         header.addWidget(maximize_button)
         header.addWidget(close_button)
@@ -153,6 +162,10 @@ class IVIWindow(QWidget):
         )
         status.setObjectName("status")
         layout.addWidget(status)
+
+        # Avatar
+        self.avatar = AvatarWidget()
+        layout.addWidget(self.avatar)
 
         # Conversación
         self.chat = QPlainTextEdit()
@@ -183,6 +196,23 @@ class IVIWindow(QWidget):
         self.input.returnPressed.connect(self.respond)
         self.send_button.clicked.connect(self.respond)
 
+        # Primer uso: pedir la API key
+        if not is_configured():
+            self.chat.appendPlainText(
+                "\nIVI: Antes de empezar necesito tu API key de Groq."
+            )
+            QTimer.singleShot(400, self.open_settings)
+
+    # Configuracion
+    def open_settings(self):
+        dialog = SettingsDialog(self)
+        if dialog.exec():
+            reload_client()
+            if is_configured():
+                self.chat.appendPlainText("\nIVI: Configuración guardada.")
+            else:
+                self.chat.appendPlainText("\nIVI: Aún no hay API key configurada.")
+
     # Enviar mensaje
     def respond(self):
         text = self.input.text().strip()
@@ -196,6 +226,7 @@ class IVIWindow(QWidget):
         self.chat.appendPlainText("\nTú: " + text)
         self.chat.appendPlainText("IVI: Estoy pensando...")
 
+        self.avatar.set_state("thinking")
         self.input.clear()
         self.input.setDisabled(True)
         self.send_button.setDisabled(True)
@@ -221,6 +252,12 @@ class IVIWindow(QWidget):
         self.chat.appendPlainText("IVI: " + response)
         self.chat.verticalScrollBar().setValue(
             self.chat.verticalScrollBar().maximum()
+        )
+
+        self.avatar.set_state("speaking")
+        QTimer.singleShot(
+            min(6000, 800 + len(response) * 35),
+            lambda: self.avatar.set_state("idle"),
         )
 
         self.input.setDisabled(False)

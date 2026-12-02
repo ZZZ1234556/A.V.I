@@ -1,6 +1,22 @@
+# Entornos virtuales
 .venv/
-.env
+.venv-*/
+venv/
+
+# Python
 __pycache__/
 *.pyc
-dist/
+
+# Secretos
+.env
+config.json
+
+# Compilacion
 build/
+dist/
+*.spec
+
+# Editores / sistema
+.vscode/
+.idea/
+Thumbs.db

@@ -1,17 +1,26 @@
 import json
-import os
 
-from dotenv import load_dotenv
 from groq import Groq
 
+import config
 from pc_control import TOOLS, run_tool
 
-load_dotenv()
+client = None
 
-api_key = os.getenv("GROQ_API_KEY")
-client = Groq(api_key=api_key, timeout=30) if api_key else None
 
-MODEL = "openai/gpt-oss-120b"
+def reload_client():
+    """Crea (o borra) el cliente de Groq segun la configuracion guardada."""
+    global client
+    key = config.get_api_key()
+    client = Groq(api_key=key, timeout=30) if key else None
+
+
+def is_configured():
+    return client is not None
+
+
+reload_client()
+
 MAX_HISTORY = 20
 MAX_TOOL_ROUNDS = 5
 
@@ -31,7 +40,7 @@ history = []  # Solo mensajes de texto (usuario / asistente)
 
 def ask_ivi(message):
     if client is None:
-        return "No está configurada la API de Groq (revisa tu archivo .env)."
+        return "Falta tu API key de Groq. Pulsa el engranaje ⚙ para configurarla."
 
     history.append({"role": "user", "content": message})
     del history[:-MAX_HISTORY]
@@ -41,7 +50,7 @@ def ask_ivi(message):
     answer = ""
     for _ in range(MAX_TOOL_ROUNDS):
         response = client.chat.completions.create(
-            model=MODEL,
+            model=config.get_model(),
             messages=messages,
             tools=TOOLS,
             tool_choice="auto",
