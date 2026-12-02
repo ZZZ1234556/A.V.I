@@ -39,3 +39,14 @@ def update(**values):
     data = load()
     data.update(values)
     save(data)
+
+
+DEFAULT_VOICE = "es-MX-DaliaNeural"
+
+
+def get_voice():
+    return load().get("voice") or DEFAULT_VOICE
+
+
+def voice_enabled():
+    return bool(load().get("voice_enabled", True))

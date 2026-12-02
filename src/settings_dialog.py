@@ -6,6 +6,18 @@ from PySide6.QtCore import Qt
 
 import config
 
+VOICES = [
+    ("es-MX-DaliaNeural", "Dalia (México)"),
+    ("es-SV-LorenaNeural", "Lorena (El Salvador)"),
+    ("es-ES-ElviraNeural", "Elvira (España)"),
+    ("es-AR-ElenaNeural", "Elena (Argentina)"),
+    ("es-CO-SalomeNeural", "Salomé (Colombia)"),
+    ("es-US-PalomaNeural", "Paloma (EE. UU.)"),
+    ("es-CL-CatalinaNeural", "Catalina (Chile)"),
+    ("es-PE-CamilaNeural", "Camila (Perú)"),
+    ("es-VE-PaolaNeural", "Paola (Venezuela)"),
+]
+
 MODELS = [
     "openai/gpt-oss-120b",
     "openai/gpt-oss-20b",
@@ -51,6 +63,18 @@ class SettingsDialog(QDialog):
         self.model_box.setCurrentText(config.get_model())
         layout.addWidget(self.model_box)
 
+        self.voice_on = QCheckBox("IVI habla en voz alta")
+        self.voice_on.setChecked(config.voice_enabled())
+        layout.addWidget(self.voice_on)
+
+        layout.addWidget(QLabel("Voz"))
+        self.voice_box = QComboBox()
+        for code, label in VOICES:
+            self.voice_box.addItem(label, code)
+        index = self.voice_box.findData(config.get_voice())
+        self.voice_box.setCurrentIndex(index if index >= 0 else 0)
+        layout.addWidget(self.voice_box)
+
         note = QLabel(
             "La clave se guarda solo en tu PC (%APPDATA%\\IVI), "
             "nunca dentro del programa."
@@ -74,5 +98,7 @@ class SettingsDialog(QDialog):
         config.update(
             groq_api_key=self.key_input.text().strip(),
             model=self.model_box.currentText().strip() or config.DEFAULT_MODEL,
+            voice=self.voice_box.currentData(),
+            voice_enabled=self.voice_on.isChecked(),
         )
         self.accept()

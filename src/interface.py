@@ -1,4 +1,3 @@
-
 from PySide6.QtWidgets import (
     QWidget, QLabel, QPushButton,
     QVBoxLayout, QHBoxLayout, QLineEdit,
@@ -10,6 +9,8 @@ from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from assistant import ask_ivi, reload_client, is_configured
 from settings_dialog import SettingsDialog
 from avatar import AvatarWidget
+from voice import Speaker
+import config
 
 
 class AIWorker(QThread):
@@ -167,6 +168,11 @@ class IVIWindow(QWidget):
         self.avatar = AvatarWidget()
         layout.addWidget(self.avatar)
 
+        # Voz
+        self.speaker = Speaker(self)
+        self.speaker.speaking_changed.connect(self.on_speaking_changed)
+        self.speaker.error.connect(self.on_voice_error)
+
         # Conversación
         self.chat = QPlainTextEdit()
         self.chat.setReadOnly(True)
@@ -223,6 +229,7 @@ class IVIWindow(QWidget):
         if self.worker is not None and self.worker.isRunning():
             return
 
+        self.speaker.stop()
         self.chat.appendPlainText("\nTú: " + text)
         self.chat.appendPlainText("IVI: Estoy pensando...")
 
@@ -254,15 +261,23 @@ class IVIWindow(QWidget):
             self.chat.verticalScrollBar().maximum()
         )
 
-        self.avatar.set_state("speaking")
-        QTimer.singleShot(
-            min(6000, 800 + len(response) * 35),
-            lambda: self.avatar.set_state("idle"),
-        )
+        # Voz: el avatar sigue en "pensando" hasta que empiece el audio
+        if not self.speaker.speak(response):
+            self.avatar.set_state("idle")
 
         self.input.setDisabled(False)
         self.send_button.setDisabled(False)
         self.input.setFocus()
+
+    # Voz
+    def on_speaking_changed(self, speaking):
+        self.avatar.set_state("speaking" if speaking else "idle")
+
+    def on_voice_error(self, message):
+        self.avatar.set_state("idle")
+        self.chat.appendPlainText(
+            f"(No pude generar la voz: {message[:120]})"
+        )
 
     # Maximizar y restaurar
     def toggle_maximize(self):
