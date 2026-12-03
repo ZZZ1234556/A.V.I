@@ -44,7 +44,7 @@ STT_MODEL = "whisper-large-v3-turbo"
 def transcribe(path):
     """Pasa un audio (.wav) a texto con Whisper de Groq."""
     if client is None:
-        raise RuntimeError("Falta tu API key de Groq (engranaje ⚙).")
+        raise RuntimeError("Falta tu API key de Groq (doble clic en la barra).")
     with open(path, "rb") as audio:
         result = client.audio.transcriptions.create(
             file=(os.path.basename(path), audio.read()),
@@ -56,7 +56,7 @@ def transcribe(path):
 
 def ask_avi(message):
     if client is None:
-        return "Falta tu API key de Groq. Pulsa el engranaje ⚙ para configurarla."
+        return "Falta tu API key de Groq. Dale doble clic a la barra para configurarla."
 
     history.append({"role": "user", "content": message})
     del history[:-MAX_HISTORY]

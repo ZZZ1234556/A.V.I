@@ -1,19 +1,71 @@
 import os
 
-from PySide6.QtWidgets import (
-    QWidget, QLabel, QPushButton,
-    QVBoxLayout, QHBoxLayout, QLineEdit,
-    QSizeGrip, QPlainTextEdit
-)
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
-
+from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QApplication, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit,
+    QMenu, QPushButton, QVBoxLayout, QWidget,
+)
 
 from assistant import ask_avi, reload_client, is_configured, transcribe
 from settings_dialog import SettingsDialog
 from avatar import AvatarWidget
 from voice import Speaker
 from mic import Recorder
-import config
+
+WIDTH = 340
+PLACEHOLDER = "Hablemos..."
+
+STYLE = """
+    QFrame#pill {
+        background: rgba(16, 20, 28, 238);
+        border: 1px solid rgba(103, 217, 255, 70);
+        border-radius: 23px;
+    }
+    QLineEdit#chatInput {
+        background: transparent;
+        border: none;
+        color: #E0F4FF;
+        font-family: "Segoe UI";
+        font-size: 14px;
+        selection-background-color: #12658A;
+    }
+    QPushButton#pillButton {
+        background: transparent;
+        border: none;
+        border-radius: 17px;
+        color: #BFE6F5;
+        font-size: 16px;
+    }
+    QPushButton#pillButton:hover {
+        background: rgba(103, 217, 255, 55);
+    }
+    QPushButton#pillButton:disabled {
+        color: #4C6272;
+    }
+    QLabel#caption {
+        background: rgba(11, 18, 32, 225);
+        border: 1px solid rgba(103, 217, 255, 60);
+        border-radius: 14px;
+        color: #E0F4FF;
+        font-family: "Segoe UI";
+        font-size: 12px;
+        padding: 8px 12px;
+    }
+"""
+
+MENU_STYLE = """
+    QMenu {
+        background: #0F1A2A;
+        color: #E0F4FF;
+        border: 1px solid #28516D;
+        padding: 4px;
+        font-family: "Segoe UI";
+    }
+    QMenu::item { padding: 6px 20px; border-radius: 6px; }
+    QMenu::item:selected { background: #12658A; }
+    QMenu::separator { height: 1px; background: #28516D; margin: 4px 8px; }
+"""
 
 
 class AIWorker(QThread):
@@ -52,228 +104,182 @@ class STTWorker(QThread):
                 pass
 
 
+class DoubleClickLineEdit(QLineEdit):
+    double_clicked = Signal()
+
+    def mouseDoubleClickEvent(self, event):
+        self.double_clicked.emit()
+
+
+class Pill(QFrame):
+    double_clicked = Signal()
+
+    def mouseDoubleClickEvent(self, event):
+        self.double_clicked.emit()
+
+
 class AVIWindow(QWidget):
+    """Solo la onda de AVI y, debajo, su barrita para escribirle.
+
+    - Clic en la onda: muestra u oculta la barra (también con Esc).
+    - Doble clic en la barra: abre la configuración.
+    - Arrastrar: mueve la ventana. Clic derecho: menú (incluye Salir).
+    """
 
     def __init__(self):
         super().__init__()
 
         self.worker = None
         self.stt_worker = None
-        self.drag_position = None
-        self.is_maximized = False
-        self.normal_geometry = None
+        self.last_response = ""
+        self._press_pos = None
+        self._drag_offset = None
+        self._moved = False
 
         self.setWindowTitle("AVI")
-        self.resize(380, 480)
-        self.setMinimumSize(300, 400)
-
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint |
             Qt.WindowType.WindowStaysOnTopHint
         )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setStyleSheet(STYLE)
 
-        self.setStyleSheet("""
-            QWidget {
-                background-color: #0B1220;
-                color: #E0F4FF;
-                font-family: Segoe UI;
-            }
-
-            QLabel#title {
-                color: #67D9FF;
-                font-size: 25px;
-                font-weight: bold;
-            }
-
-            QLabel#status {
-                color: #6E9DB8;
-                font-size: 10px;
-            }
-
-            QLabel#response {
-                color: #C5E8F5;
-                font-size: 12px;
-            }
-
-            QPlainTextEdit {
-                background: #101D2E;
-                border: 1px solid #203B55;
-                border-radius: 9px;
-                padding: 8px;
-                color: #C5E8F5;
-                font-size: 12px;
-            }
-
-            QLineEdit {
-                background: #152438;
-                border: 1px solid #28516D;
-                border-radius: 10px;
-                padding: 10px;
-                color: white;
-            }
-
-            QPushButton {
-                background: #12658A;
-                border: none;
-                border-radius: 8px;
-                padding: 8px;
-                color: white;
-            }
-
-            QPushButton:hover {
-                background: #168AB8;
-            }
-
-            QPushButton:disabled {
-                background: #26394A;
-                color: #8295A5;
-            }
-
-            QPushButton#windowButton {
-                background: #152438;
-                font-size: 15px;
-                padding: 4px;
-            }
-
-            QPushButton#windowButton:hover {
-                background: #28516D;
-            }
-
-            QPushButton#micButton {
-                background: #152438;
-                border: 1px solid #28516D;
-                border-radius: 10px;
-                font-size: 15px;
-                padding: 6px;
-            }
-
-            QPushButton#micButton:hover {
-                background: #28516D;
-            }
-        """)
-
-        # Diseño principal
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(15, 12, 15, 10)
-        layout.setSpacing(10)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(8)
+        layout.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
 
-        # Barra superior
-        header = QHBoxLayout()
+        # Onda de sonido
+        self.wave = AvatarWidget()
+        self.wave.setFixedSize(WIDTH - 20, 100)
+        layout.addWidget(self.wave)
 
-        title = QLabel("A.V.I.")
-        title.setObjectName("title")
+        # Texto de apoyo (solo aparece si AVI no puede hablar o hay un aviso)
+        self.caption = QLabel()
+        self.caption.setObjectName("caption")
+        self.caption.setWordWrap(True)
+        self.caption.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.caption.setFixedWidth(WIDTH - 20)
+        self.caption.hide()
+        layout.addWidget(self.caption)
 
-        settings_button = QPushButton("⚙")
-        settings_button.setObjectName("windowButton")
-        settings_button.setFixedSize(30, 28)
-        settings_button.setToolTip("Configuración")
-        settings_button.clicked.connect(self.open_settings)
+        self.caption_timer = QTimer(self)
+        self.caption_timer.setSingleShot(True)
+        self.caption_timer.timeout.connect(self.caption.hide)
 
-        minimize_button = QPushButton("—")
-        minimize_button.setObjectName("windowButton")
-        minimize_button.setFixedSize(30, 28)
-        minimize_button.clicked.connect(self.showMinimized)
+        # Barrita para escribir
+        self.bar = Pill()
+        self.bar.setObjectName("pill")
+        self.bar.setFixedHeight(46)
+        row = QHBoxLayout(self.bar)
+        row.setContentsMargins(18, 0, 8, 0)
+        row.setSpacing(2)
 
-        maximize_button = QPushButton("□")
-        maximize_button.setObjectName("windowButton")
-        maximize_button.setFixedSize(30, 28)
-        maximize_button.clicked.connect(self.toggle_maximize)
+        self.input = DoubleClickLineEdit()
+        self.input.setObjectName("chatInput")
+        self.input.setPlaceholderText(PLACEHOLDER)
+        row.addWidget(self.input, 1)
 
-        close_button = QPushButton("×")
-        close_button.setObjectName("windowButton")
-        close_button.setFixedSize(30, 28)
-        close_button.clicked.connect(self.close)
+        self.mic_button = QPushButton("🎤")
+        self.mic_button.setObjectName("pillButton")
+        self.mic_button.setFixedSize(34, 34)
+        self.mic_button.setToolTip("Hablar con AVI")
+        row.addWidget(self.mic_button)
 
-        header.addWidget(title)
-        header.addStretch()
-        header.addWidget(settings_button)
-        header.addWidget(minimize_button)
-        header.addWidget(maximize_button)
-        header.addWidget(close_button)
+        self.send_button = QPushButton("➤")
+        self.send_button.setObjectName("pillButton")
+        self.send_button.setFixedSize(34, 34)
+        self.send_button.setToolTip("Enviar")
+        row.addWidget(self.send_button)
 
-        layout.addLayout(header)
-
-        # Estado
-        status = QLabel(
-            "ASISTENTE VIRTUAL INDEPENDIENTE"
-        )
-        status.setObjectName("status")
-        layout.addWidget(status)
-
-        # Avatar
-        self.avatar = AvatarWidget()
-        layout.addWidget(self.avatar)
+        layout.addWidget(self.bar)
 
         # Voz
         self.speaker = Speaker(self)
         self.speaker.speaking_changed.connect(self.on_speaking_changed)
         self.speaker.error.connect(self.on_voice_error)
 
-        # Conversación
-        self.chat = QPlainTextEdit()
-        self.chat.setReadOnly(True)
-        self.chat.setPlainText(
-            "AVI: Sistema iniciado. A tus órdenes."
-        )
-        layout.addWidget(self.chat, 1)
-
         # Micrófono
         self.recorder = Recorder(self)
         self.recorder.recording_changed.connect(self.on_recording_changed)
+        self.recorder.level.connect(self.wave.set_level)
         self.recorder.finished.connect(self.on_recording_finished)
         self.recorder.error.connect(self.on_mic_error)
 
-        # Entrada de texto + botón de micrófono
-        input_row = QHBoxLayout()
-        input_row.setSpacing(6)
-
-        self.input = QLineEdit()
-        self.input.setPlaceholderText("Escribe a AVI...")
-        input_row.addWidget(self.input, 1)
-
-        self.mic_button = QPushButton("🎤")
-        self.mic_button.setObjectName("micButton")
-        self.mic_button.setFixedSize(42, 40)
-        self.mic_button.setToolTip("Hablar con AVI")
-        self.mic_button.clicked.connect(self.toggle_mic)
-        input_row.addWidget(self.mic_button)
-
-        layout.addLayout(input_row)
-
-        # Botón enviar
-        self.send_button = QPushButton("ENVIAR")
-        layout.addWidget(self.send_button)
-
-        # Control de tamaño
-        grip_layout = QHBoxLayout()
-        grip_layout.addStretch()
-
-        self.size_grip = QSizeGrip(self)
-        grip_layout.addWidget(self.size_grip)
-
-        layout.addLayout(grip_layout)
-
+        # Conexiones
         self.input.returnPressed.connect(self.respond)
         self.send_button.clicked.connect(self.respond)
+        self.mic_button.clicked.connect(self.toggle_mic)
+        self.input.double_clicked.connect(self.request_settings)
+        self.bar.double_clicked.connect(self.request_settings)
+
+        hide_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        hide_shortcut.activated.connect(self.hide_bar)
 
         # Primer uso: pedir la API key
         if not is_configured():
-            self.chat.appendPlainText(
-                "\nIVI: Antes de empezar necesito tu API key de Groq."
+            self.show_caption(
+                "Antes de empezar necesito tu API key de Groq. "
+                "Dale doble clic a la barra para configurarla.",
+                7000,
             )
             QTimer.singleShot(400, self.open_settings)
 
-    # Configuracion
+    # ---------- Barra ----------
+    def hide_bar(self):
+        if self.recorder.is_recording:
+            self.recorder.cancel()
+            self.wave.set_state("idle")
+            self.restore_input()
+        self.bar.hide()
+
+    def show_bar(self):
+        self.bar.show()
+        self.activateWindow()
+        self.input.setFocus()
+
+    def toggle_bar(self):
+        if self.bar.isVisible():
+            self.hide_bar()
+        else:
+            self.show_bar()
+
+    # ---------- Avisos ----------
+    def show_caption(self, text, ms=None):
+        text = (text or "").strip()
+        if not text:
+            return
+        if len(text) > 240:
+            text = text[:237] + "..."
+        self.caption.setText(text)
+        self.caption.setFixedHeight(self.caption.heightForWidth(WIDTH - 20) + 4)
+        self.caption.show()
+        self.caption_timer.start(ms or max(4000, len(text) * 70))
+
+    # ---------- Configuración ----------
+    def request_settings(self):
+        # Se abre después del doble clic, no dentro de él
+        QTimer.singleShot(0, self.open_settings)
+
     def open_settings(self):
         dialog = SettingsDialog(self)
         if dialog.exec():
             reload_client()
             if is_configured():
-                self.chat.appendPlainText("\nIVI: Configuración guardada.")
+                self.show_caption("Configuración guardada.", 2500)
             else:
-                self.chat.appendPlainText("\nIVI: Aún no hay API key configurada.")
+                self.show_caption("Aún no hay API key configurada.")
 
-    # Enviar mensaje
+    # ---------- Conversación ----------
+    def set_busy(self, busy):
+        self.input.setDisabled(busy)
+        self.send_button.setDisabled(busy)
+        self.mic_button.setDisabled(busy)
+
+    def restore_input(self):
+        self.set_busy(False)
+        self.input.setPlaceholderText(PLACEHOLDER)
+
     def respond(self):
         text = self.input.text().strip()
 
@@ -284,48 +290,37 @@ class AVIWindow(QWidget):
             return
 
         self.speaker.stop()
-        self.chat.appendPlainText("\nTú: " + text)
-        self.chat.appendPlainText("AVI: Estoy pensando...")
-
-        self.avatar.set_state("thinking")
+        self.caption.hide()
+        self.wave.set_state("thinking")
         self.input.clear()
-        self.input.setDisabled(True)
-        self.send_button.setDisabled(True)
-        self.mic_button.setDisabled(True)
+        self.input.setPlaceholderText("Pensando...")
+        self.set_busy(True)
 
         self.worker = AIWorker(text)
-
-        self.worker.finished_response.connect(
-            self.show_response
-        )
-
+        self.worker.finished_response.connect(self.show_response)
         self.worker.start()
 
-    # Mostrar respuesta
     def show_response(self, response):
-        cursor = self.chat.textCursor()
-        cursor.movePosition(cursor.MoveOperation.End)
+        self.last_response = response
+        self.restore_input()
+        if self.bar.isVisible():
+            self.input.setFocus()
 
-        # Sustituir el mensaje de espera (ultimo bloque del chat)
-        cursor.select(cursor.SelectionType.BlockUnderCursor)
-        if cursor.selectedText().strip() == "AVI: Estoy pensando...":
-            cursor.removeSelectedText()
-
-        self.chat.appendPlainText("AVI: " + response)
-        self.chat.verticalScrollBar().setValue(
-            self.chat.verticalScrollBar().maximum()
-        )
-
-        # Voz: el avatar sigue en "pensando" hasta que empiece el audio
+        # La onda sigue en "pensando" hasta que empiece el audio
         if not self.speaker.speak(response):
-            self.avatar.set_state("idle")
+            # Sin voz: se muestra el texto un momento
+            self.wave.set_state("idle")
+            self.show_caption(response)
 
-        self.input.setDisabled(False)
-        self.send_button.setDisabled(False)
-        self.mic_button.setDisabled(False)
-        self.input.setFocus()
+    # ---------- Voz ----------
+    def on_speaking_changed(self, speaking):
+        self.wave.set_state("speaking" if speaking else "idle")
 
-    # Micrófono
+    def on_voice_error(self, message):
+        self.wave.set_state("idle")
+        self.show_caption(self.last_response or f"No pude generar la voz: {message[:100]}")
+
+    # ---------- Micrófono ----------
     def toggle_mic(self):
         if self.recorder.is_recording:
             self.recorder.stop()
@@ -339,18 +334,19 @@ class AVIWindow(QWidget):
             return
 
         if not is_configured():
-            self.chat.appendPlainText(
-                "\nIVI: Necesito tu API key de Groq para entender tu voz (⚙)."
-            )
+            self.show_caption("Necesito tu API key de Groq para entender tu voz.")
             return
 
-        self.speaker.stop()  # para que AVI no se escuche a sí misma
+        self.speaker.stop()  # para que AVI no se escuche a sí mismo
         self.recorder.start()
 
     def on_recording_changed(self, recording):
         if recording:
+            self.wave.set_state("listening")
             self.mic_button.setText("⏹")
-            self.mic_button.setStyleSheet("background: #B3263A;")
+            self.mic_button.setStyleSheet(
+                "background: rgba(179, 38, 58, 220); color: white; border-radius: 17px;"
+            )
             self.mic_button.setToolTip("Terminar y enviar")
             self.input.setPlaceholderText("Escuchando... pulsa ⏹ para enviar")
             self.input.setDisabled(True)
@@ -359,8 +355,10 @@ class AVIWindow(QWidget):
             self.mic_button.setText("🎤")
             self.mic_button.setStyleSheet("")
             self.mic_button.setToolTip("Hablar con AVI")
+            self.wave.set_level(0.0)
 
     def on_recording_finished(self, path):
+        self.wave.set_state("thinking")
         self.input.setPlaceholderText("Transcribiendo...")
         self.mic_button.setDisabled(True)
         self.stt_worker = STTWorker(path)
@@ -371,82 +369,78 @@ class AVIWindow(QWidget):
     def on_transcribed(self, text):
         self.restore_input()
         if not text:
-            self.chat.appendPlainText("\n(No te entendí, intenta de nuevo.)")
+            self.wave.set_state("idle")
+            self.show_caption("No te entendí, intenta de nuevo.", 3000)
             return
         self.input.setText(text)
         self.respond()
 
     def on_mic_error(self, message):
+        self.wave.set_state("idle")
         self.restore_input()
-        self.chat.appendPlainText(f"\n(Micrófono: {message[:160]})")
+        self.show_caption(f"Micrófono: {message[:160]}")
 
-    def restore_input(self):
-        self.input.setDisabled(False)
-        self.send_button.setDisabled(False)
-        self.mic_button.setDisabled(False)
-        self.input.setPlaceholderText("Escribe a AVI...")
-
-    # Voz
-    def on_speaking_changed(self, speaking):
-        self.avatar.set_state("speaking" if speaking else "idle")
-
-    def on_voice_error(self, message):
-        self.avatar.set_state("idle")
-        self.chat.appendPlainText(
-            f"(No pude generar la voz: {message[:120]})"
-        )
-
-    # Maximizar y restaurar
-    def toggle_maximize(self):
-        if not self.is_maximized:
-            self.normal_geometry = self.geometry()
-
-            screen = self.screen()
-
-            if screen:
-                self.setGeometry(screen.availableGeometry())
-
-            self.is_maximized = True
-
-        else:
-            if self.normal_geometry:
-                self.setGeometry(self.normal_geometry)
-
-            self.is_maximized = False
-
-    # Mover ventana
+    # ---------- Ratón: arrastrar, clic en la onda, menú ----------
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
-            self.drag_position = (
-                event.globalPosition().toPoint()
-                - self.frameGeometry().topLeft()
+            self._press_pos = event.position().toPoint()
+            self._drag_offset = (
+                event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             )
+            self._moved = False
 
     def mouseMoveEvent(self, event):
         if (
             event.buttons() & Qt.MouseButton.LeftButton
-            and self.drag_position is not None
-            and not self.is_maximized
+            and self._drag_offset is not None
         ):
-            self.move(
-                event.globalPosition().toPoint()
-                - self.drag_position
-            )
+            if (event.position().toPoint() - self._press_pos).manhattanLength() > 4:
+                self._moved = True
+            if self._moved:
+                self.move(event.globalPosition().toPoint() - self._drag_offset)
 
     def mouseReleaseEvent(self, event):
-        self.drag_position = None
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and self._drag_offset is not None
+            and not self._moved
+        ):
+            pos = event.position().toPoint()
+            if self.wave.geometry().contains(pos):
+                self.toggle_bar()
+            elif self.caption.isVisible() and self.caption.geometry().contains(pos):
+                self.caption.hide()
+        self._drag_offset = None
 
-    # Posición inicial
+    def contextMenuEvent(self, event):
+        menu = QMenu(self)
+        menu.setStyleSheet(MENU_STYLE)
+        toggle = menu.addAction(
+            "Ocultar barra" if self.bar.isVisible() else "Mostrar barra"
+        )
+        settings = menu.addAction("Configuración")
+        menu.addSeparator()
+        quit_action = menu.addAction("Salir")
+
+        chosen = menu.exec(event.globalPos())
+        if chosen == toggle:
+            self.toggle_bar()
+        elif chosen == settings:
+            self.open_settings()
+        elif chosen == quit_action:
+            QApplication.quit()
+
+    # ---------- Posición inicial ----------
     def show_at_bottom(self):
         screen = self.screen()
+        size = self.sizeHint()
 
         if screen:
             area = screen.availableGeometry()
-
-            x = area.right() - self.width() - 20
-            y = area.bottom() - self.height() - 20
-
+            x = area.right() - size.width() - 20
+            y = area.bottom() - size.height() - 20
             self.move(x, y)
 
         self.show()
         self.activateWindow()
+        self.input.setFocus()

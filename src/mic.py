@@ -40,6 +40,7 @@ def find_device():
 
 class Recorder(QObject):
     recording_changed = Signal(bool)
+    level = Signal(float)    # volumen en vivo (0 a 1), para animar la onda
     finished = Signal(str)   # ruta del .wav listo
     error = Signal(str)
 
@@ -101,9 +102,43 @@ class Recorder(QObject):
         self.recording_changed.emit(False)
         self._save()
 
+    def cancel(self):
+        """Corta la grabación y la descarta (no se envía nada)."""
+        if self._source is None:
+            return
+        self._timer.stop()
+        self._source.stop()
+        self._source = None
+        self._io = None
+        self._data = bytearray()
+        self.recording_changed.emit(False)
+
     def _read(self):
-        if self._io is not None:
-            self._data += bytes(self._io.readAll())
+        if self._io is None:
+            return
+        raw = bytes(self._io.readAll())
+        if raw:
+            self._data += raw
+            self.level.emit(self._chunk_level(raw))
+
+    def _chunk_level(self, raw):
+        """Volumen (0 a 1) de un pedacito de audio."""
+        sample_format = self._format.sampleFormat()
+        try:
+            if sample_format == QAudioFormat.SampleFormat.Int16:
+                samples, scale = array.array("h"), 32768.0
+                samples.frombytes(raw[: len(raw) // 2 * 2])
+            elif sample_format == QAudioFormat.SampleFormat.Float:
+                samples, scale = array.array("f"), 1.0
+                samples.frombytes(raw[: len(raw) // 4 * 4])
+            elif sample_format == QAudioFormat.SampleFormat.Int32:
+                samples, scale = array.array("i"), 2147483648.0
+                samples.frombytes(raw[: len(raw) // 4 * 4])
+            else:
+                return 0.0
+            return min(1.0, max((abs(x) for x in samples), default=0) / scale)
+        except Exception:
+            return 0.0
 
     def _save(self):
         fmt = self._format
@@ -133,7 +168,7 @@ class Recorder(QObject):
             return
         if max((abs(x) for x in pcm), default=0) < MIN_PEAK:
             self.error.emit(
-                "No te escuché. Habla más cerca o elige otro micrófono en ⚙."
+                "No te escuché. Habla más cerca o elige otro micrófono (doble clic en la barra)."
             )
             return
 

@@ -1,8 +1,6 @@
-"""Voz de AVI: genera audio con edge-tts (voces neuronales de Microsoft, gratis)
-y lo reproduce con Qt. El avatar se anima solo mientras suena el audio."""
+
 import asyncio
 import os
-import re
 import tempfile
 import uuid
 from pathlib import Path
@@ -14,22 +12,13 @@ import config
 
 try:
     import edge_tts
-except ImportError:  # pragma: no cover
+except ImportError:
     edge_tts = None
 
 
-def clean_text(text):
-    """Quita formato Markdown, enlaces y simbolos que sonarian raro al leerlos."""
-    text = re.sub(r"```.*?```", " ", text, flags=re.S)
-    text = re.sub(r"https?://\S+", " ", text)
-    text = re.sub(r"[*_`#>|~]+", "", text)
-    text = re.sub(r"\s+", " ", text)
-    return text.strip()
-
-
-class _TTSWorker(QThread):
-    ready = Signal(int, str)   # token, ruta del mp3
-    failed = Signal(int, str)  # token, mensaje de error
+class TTSWorker(QThread):
+    ready = Signal(int, str)
+    failed = Signal(int, str)
 
     def __init__(self, token, text, voice):
         super().__init__()
@@ -38,16 +27,33 @@ class _TTSWorker(QThread):
         self.voice = voice
 
     def run(self):
+        path = str(
+            Path(tempfile.gettempdir()) /
+            f"avi_{uuid.uuid4().hex}.mp3"
+        )
+
         try:
             if edge_tts is None:
-                raise RuntimeError("falta instalar edge-tts (pip install edge-tts)")
-            path = str(Path(tempfile.gettempdir()) / f"avi_{uuid.uuid4().hex}.mp3")
+                raise RuntimeError(
+                    "No está instalado edge-tts."
+                )
 
-            async def go():
-                await edge_tts.Communicate(self.text, self.voice).save(path)
+            async def generate():
+                communicate = edge_tts.Communicate(
+                    self.text,
+                    self.voice
+                )
+                await communicate.save(path)
 
-            asyncio.run(go())
+            asyncio.run(generate())
+
+            if not os.path.exists(path) or os.path.getsize(path) == 0:
+                raise RuntimeError(
+                    "El archivo de voz se generó vacío."
+                )
+
             self.ready.emit(self.token, path)
+
         except Exception as error:
             self.failed.emit(self.token, str(error))
 
@@ -58,66 +64,126 @@ class Speaker(QObject):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._token = 0
-        self._worker = None
-        self._current = None
 
-        self.player = QMediaPlayer(self)
+        self.token = 0
+        self.worker = None
+        self.current_file = None
+        self.pending_path = None
+
         self.audio = QAudioOutput(self)
         self.audio.setVolume(1.0)
-        self.player.setAudioOutput(self.audio)
-        self.player.playbackStateChanged.connect(self._on_state)
+        self.audio.setMuted(False)
 
-        # Limpia restos de ejecuciones anteriores
-        for old in Path(tempfile.gettempdir()).glob("avi_*.mp3"):
-            try:
-                old.unlink()
-            except OSError:
-                pass
+        self.player = QMediaPlayer(self)
+        self.player.setAudioOutput(self.audio)
+
+        self.player.mediaStatusChanged.connect(
+            self.on_media_status
+        )
+
+        self.player.errorOccurred.connect(
+            self.on_player_error
+        )
+
+        self.player.playbackStateChanged.connect(
+            self.on_playback_state
+        )
 
     def speak(self, text):
-        """Devuelve True si empezo a generar voz."""
         if not config.voice_enabled():
             return False
-        text = clean_text(text)
+
+        text = " ".join((text or "").split())
+
         if not text:
             return False
 
         self.stop()
-        self._token += 1
-        worker = _TTSWorker(self._token, text[:1500], config.get_voice())
-        worker.ready.connect(self._on_ready)
-        worker.failed.connect(self._on_failed)
-        self._worker = worker
-        worker.start()
+        self.token += 1
+
+        self.pending_path = None
+
+        self.worker = TTSWorker(
+            self.token,
+            text[:1500],
+            config.get_voice()
+        )
+
+        self.worker.ready.connect(self.on_ready)
+        self.worker.failed.connect(self.on_failed)
+        self.worker.start()
+
         return True
 
     def stop(self):
-        self._token += 1  # invalida cualquier audio que aun se este generando
+        self.token += 1
+
         self.player.stop()
+        self.player.setSource(QUrl())
 
-    def _on_ready(self, token, path):
-        if token != self._token:
-            self._remove(path)
+        self.pending_path = None
+        self.speaking_changed.emit(False)
+
+        self.remove_current_file()
+
+    def on_ready(self, token, path):
+        if token != self.token:
+            self.remove_file(path)
             return
-        previous = self._current
-        self._current = path
-        self.player.setSource(QUrl.fromLocalFile(path))
-        self.player.play()
-        if previous:
-            self._remove(previous)
 
-    def _on_failed(self, token, message):
-        if token == self._token:
+        self.remove_current_file()
+
+        self.current_file = path
+        self.pending_path = path
+
+        self.player.setSource(
+            QUrl.fromLocalFile(path)
+        )
+
+    def on_media_status(self, status):
+        if status == QMediaPlayer.MediaStatus.LoadedMedia:
+            if self.pending_path:
+                self.pending_path = None
+                self.player.play()
+
+        elif status == QMediaPlayer.MediaStatus.InvalidMedia:
+            self.error.emit(
+                "Windows no pudo cargar el archivo de audio."
+            )
+
+        elif status == QMediaPlayer.MediaStatus.EndOfMedia:
             self.speaking_changed.emit(False)
-            self.error.emit(message)
+            self.player.setSource(QUrl())
+            self.remove_current_file()
 
-    def _on_state(self, state):
-        self.speaking_changed.emit(state == QMediaPlayer.PlaybackState.PlayingState)
+    def on_player_error(self, error, message):
+        self.speaking_changed.emit(False)
+
+        self.error.emit(
+            f"Error del reproductor: {message}"
+        )
+
+    def on_playback_state(self, state):
+        self.speaking_changed.emit(
+            state == QMediaPlayer.PlaybackState.PlayingState
+        )
+
+    def on_failed(self, token, message):
+        if token == self.token:
+            self.speaking_changed.emit(False)
+            self.error.emit(
+                f"No pude generar la voz: {message}"
+            )
+
+    def remove_current_file(self):
+        if self.current_file:
+            self.remove_file(self.current_file)
+            self.current_file = None
 
     @staticmethod
-    def _remove(path):
+    def remove_file(path):
         try:
-            os.remove(path)
+            if path and os.path.exists(path):
+                os.remove(path)
         except OSError:
             pass

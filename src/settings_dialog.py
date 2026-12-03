@@ -26,9 +26,41 @@ MODELS = [
 ]
 
 
+DIALOG_STYLE = """
+    QDialog, QLabel, QCheckBox {
+        background-color: #0B1220;
+        color: #E0F4FF;
+        font-family: "Segoe UI";
+    }
+    QLineEdit, QComboBox {
+        background: #152438;
+        border: 1px solid #28516D;
+        border-radius: 8px;
+        padding: 6px;
+        color: white;
+    }
+    QComboBox QAbstractItemView {
+        background: #152438;
+        color: white;
+        selection-background-color: #12658A;
+    }
+    QPushButton {
+        background: #12658A;
+        border: none;
+        border-radius: 8px;
+        padding: 8px 14px;
+        color: white;
+    }
+    QPushButton:hover {
+        background: #168AB8;
+    }
+"""
+
+
 class SettingsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setStyleSheet(DIALOG_STYLE)
         self.setWindowTitle("Configuración de AVI")
         self.setMinimumWidth(340)
         self.setModal(True)

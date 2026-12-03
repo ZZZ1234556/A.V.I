@@ -9,7 +9,7 @@ Funciona con la API de [Groq](https://console.groq.com/keys).
 
 1. Descarga `AVI-windows.zip` desde [Releases](../../releases).
 2. Descomprime y ejecuta `AVI.exe`.
-3. En el primer arranque pega tu API key de Groq (o más tarde con el engranaje ⚙).
+3. En el primer arranque pega tu API key de Groq (o más tarde con doble clic en la barra).
 
 ## Ejecutar desde el código
 
@@ -36,11 +36,19 @@ python src/main.py
 Las acciones peligrosas (apagar, reiniciar, cerrar programas, ejecutar comandos)
 **siempre piden confirmación**.
 
+## Cómo se maneja
+
+- AVI aparece como una onda de sonido con su barrita para escribir debajo ("Hablemos...").
+- Quieta, la onda se ve como puntitos; se mueve cuando AVI habla o cuando le hablas.
+- **Clic en la onda** (o la tecla `Esc`): oculta o muestra la barra.
+- **Doble clic en la barra**: abre la configuración (API key, voz, micrófono).
+- **Arrastrar**: mueve a AVI por la pantalla. **Clic derecho**: menú con *Salir*.
+
 ## Voz y micrófono
 
-- AVI responde en voz alta (se puede apagar o cambiar la voz en el engranaje ⚙).
+- AVI responde en voz alta (la voz se puede apagar o cambiar en la configuración).
 - Pulsa el botón 🎤, habla y vuelve a pulsarlo (⏹): tu voz se convierte en texto y se envía sola.
-- En ⚙ puedes elegir qué micrófono usar; por defecto usa el predeterminado de Windows.
+- En la configuración puedes elegir qué micrófono usar; por defecto usa el predeterminado de Windows.
 
 ## Seguridad y privacidad
 
@@ -62,7 +70,7 @@ Recomendado Python 3.12 o 3.13 para compilar.
 ```
 src/
 ├── main.py             # punto de entrada
-├── interface.py        # ventana principal
+├── interface.py        # ventana: onda + barra para escribir
 ├── avatar.py           # avatar animado
 ├── assistant.py        # conexión con Groq + tool calling + transcripción
 ├── pc_control.py       # herramientas para controlar la PC
