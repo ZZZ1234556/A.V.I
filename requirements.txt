@@ -1,6 +1,6 @@
 PySide6
-groq
+httpx
+pillow
 pyautogui
 psutil
 edge-tts
- 

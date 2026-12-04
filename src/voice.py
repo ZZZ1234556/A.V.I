@@ -6,7 +6,7 @@ import uuid
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, QUrl, Signal
-from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QMediaDevices
 
 import config
 
@@ -73,6 +73,7 @@ class Speaker(QObject):
         self.audio = QAudioOutput(self)
         self.audio.setVolume(1.0)
         self.audio.setMuted(False)
+        self.refresh_output_device()
 
         self.player = QMediaPlayer(self)
         self.player.setAudioOutput(self.audio)
@@ -89,7 +90,22 @@ class Speaker(QObject):
             self.on_playback_state
         )
 
+    def refresh_output_device(self):
+        """Aplica la salida elegida; si fue desconectada usa la predeterminada."""
+        wanted = config.get_audio_output()
+        devices = QMediaDevices.audioOutputs()
+        selected = next(
+            (device for device in devices if bytes(device.id()).hex() == wanted),
+            None,
+        ) if wanted else None
+        if selected is None:
+            selected = QMediaDevices.defaultAudioOutput()
+        if selected and not selected.isNull():
+            self.audio.setDevice(selected)
+        return selected.description() if selected and not selected.isNull() else "Sin salida de audio"
+
     def speak(self, text):
+        self.refresh_output_device()
         if not config.voice_enabled():
             return False
 

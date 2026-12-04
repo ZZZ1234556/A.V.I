@@ -1,5 +1,6 @@
 import os
 
+import config
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
@@ -70,6 +71,7 @@ MENU_STYLE = """
 
 class AIWorker(QThread):
     finished_response = Signal(str)
+    status = Signal(str)  # nombre de la herramienta que AVI está usando
 
     def __init__(self, message):
         super().__init__()
@@ -77,7 +79,7 @@ class AIWorker(QThread):
 
     def run(self):
         try:
-            response = ask_avi(self.message)
+            response = ask_avi(self.message, self.status.emit)
         except Exception as error:
             response = f"Error: {error}"
 
@@ -152,6 +154,7 @@ class AVIWindow(QWidget):
         # Onda de sonido
         self.wave = AvatarWidget()
         self.wave.setFixedSize(WIDTH - 20, 100)
+        self.wave.set_theme(config.get_theme())
         layout.addWidget(self.wave)
 
         # Texto de apoyo (solo aparece si AVI no puede hablar o hay un aviso)
@@ -219,7 +222,7 @@ class AVIWindow(QWidget):
         # Primer uso: pedir la API key
         if not is_configured():
             self.show_caption(
-                "Antes de empezar necesito tu API key de Groq. "
+                "Antes de empezar necesito una API key (Groq, ChatGPT, Gemini, Claude) o Ollama. "
                 "Dale doble clic a la barra para configurarla.",
                 7000,
             )
@@ -265,6 +268,7 @@ class AVIWindow(QWidget):
         dialog = SettingsDialog(self)
         if dialog.exec():
             reload_client()
+            self.wave.set_theme(config.get_theme())
             if is_configured():
                 self.show_caption("Configuración guardada.", 2500)
             else:
@@ -298,10 +302,16 @@ class AVIWindow(QWidget):
 
         self.worker = AIWorker(text)
         self.worker.finished_response.connect(self.show_response)
+        self.worker.status.connect(self.on_tool_status)
         self.worker.start()
+
+    def on_tool_status(self, tool_name):
+        if tool_name == "look_at_screen":
+            self.show_caption("👀 Mirando tu pantalla...", 8000)
 
     def show_response(self, response):
         self.last_response = response
+        self.caption.hide()
         self.restore_input()
         if self.bar.isVisible():
             self.input.setFocus()
@@ -334,7 +344,7 @@ class AVIWindow(QWidget):
             return
 
         if not is_configured():
-            self.show_caption("Necesito tu API key de Groq para entender tu voz.")
+            self.show_caption("Necesito una API key (de Groq o de OpenAI) para entender tu voz.")
             return
 
         self.speaker.stop()  # para que AVI no se escuche a sí mismo
