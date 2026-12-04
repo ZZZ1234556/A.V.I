@@ -1,4 +1,6 @@
-# A.V.I. — Asistente Virtual Independiente
+<p align="center">
+  <img src="assets/AVI_banner.png" width="100%" alt="A.V.I.">
+</p># A.V.I. — Asistente Virtual Independiente
 
 A.V.I. (Asistente Virtual Independiente) es un asistente personal desarrollado en Python para Windows. Su objetivo es permitir que el usuario interactúe con su computadora mediante comandos de voz o texto, utilizando inteligencia artificial para responder preguntas, analizar información y ejecutar acciones en el sistema.
 
