@@ -9,6 +9,8 @@ import os
 import shutil
 import subprocess
 import time
+import threading
+from pathlib import Path
 
 import httpx
 
@@ -69,7 +71,7 @@ PROVIDERS = {
         "skip": (),
     },
     "local": {
-        "label": "IA local (detección automática)",
+        "label": "Servidor local detectado (automático)",
         "kind": "openai",
         "needs_key": False,
         "token_param": "max_tokens",
@@ -81,7 +83,7 @@ PROVIDERS = {
         "skip": ("embed", "embedding", "whisper", "tts"),
     },
     "ollama": {
-        "label": "Ollama (en tu PC)",
+        "label": "IA local (USB o disco)",
         "kind": "openai",
         "needs_key": False,
         "token_param": "max_tokens",
@@ -99,6 +101,11 @@ KEY_PROVIDERS = [p for p in ORDER if PROVIDERS[p]["needs_key"]]
 
 ANTHROPIC_VERSION = "2023-06-01"
 
+# Proceso que AVI inició. Nunca terminamos procesos ajenos.
+_ollama_process = None
+_ollama_process_lock = threading.RLock()
+_ollama_models_active = ""
+
 
 class ProviderError(Exception):
     def __init__(self, message, status=None, detail=""):
@@ -114,10 +121,10 @@ def label(provider):
 
 
 def is_ready(provider):
-    if provider == "local":
+    if provider in ("local", "ollama"):
         if discover_local_servers():
             return True
-        # Solo intenta iniciar servicios automáticamente si el usuario ya lo autorizó.
+        # Solo inicia Ollama automáticamente si el usuario lo autorizó.
         if config.local_consent():
             ok, _message = start_ollama_background()
             return ok and bool(discover_local_servers())
@@ -441,6 +448,15 @@ def describe_image(provider, model, prompt, jpeg_base64):
 
 # ---------- Lista de modelos ----------
 
+def ollama_running(timeout=0.5):
+    """True si Ollama responde, aunque todavía no tenga ningún modelo descargado."""
+    try:
+        httpx.get(config.get_ollama_host().rstrip("/") + "/api/tags", timeout=timeout).raise_for_status()
+        return True
+    except (httpx.HTTPError, ValueError):
+        return False
+
+
 def discover_local_servers(timeout=0.7):
     """Detecta servidores locales conocidos y devuelve {type, host, models}."""
     found = []
@@ -473,33 +489,178 @@ def discover_local_servers(timeout=0.7):
     return found
 
 
-def start_ollama_background():
-    """Inicia Ollama sin abrir una ventana CMD; no instala ni descarga modelos."""
+def find_ollama():
+    """Busca primero el motor asociado al almacén de modelos seleccionado."""
+    app = config.app_dir()
+    configured = config.get_ollama_executable()
+    bundled = [
+        configured,
+        str(app / "runtime" / "ollama" / "ollama.exe"),
+        str(app / "ollama" / "ollama.exe"),
+        str(app.parent / "ollama" / "ollama.exe"),
+    ]
     try:
-        # Si ya está levantado, no se inicia una segunda instancia.
-        if discover_local_servers():
-            return True, "Ya hay un servidor local activo."
-        executable = shutil.which("ollama")
-        if not executable:
-            possible = [
-                os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Ollama", "ollama.exe"),
-                os.path.join(os.environ.get("ProgramFiles", "C:\\Program Files"), "Ollama", "ollama.exe"),
-            ]
-            executable = next((x for x in possible if x and os.path.isfile(x)), None)
-        if not executable:
-            return False, "No encontré Ollama instalado. Instálalo o inicia otro servidor local compatible."
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-        subprocess.Popen(
-            [executable, "serve"], stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            creationflags=flags, close_fds=True,
-        )
-        # Espera breve a que el servicio escuche, sin mostrar consola.
-        for _ in range(20):
-            time.sleep(0.35)
-            if discover_local_servers():
-                return True, "Ollama se inició en segundo plano."
-        return False, "Ollama se inició, pero no respondió a tiempo. Revisa si ya hay otra instancia."
+        import ollama_runtime
+        bundled.insert(1, str(ollama_runtime.runtime_dir() / "ollama.exe"))
+    except Exception:
+        pass
+    for path in bundled:
+        if os.path.isfile(path):
+            return path
+    found = shutil.which("ollama")
+    if found:
+        return found
+    possible = [
+        os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Ollama", "ollama.exe"),
+        os.path.join(os.environ.get("ProgramFiles", "C:\\Program Files"), "Ollama", "ollama.exe"),
+    ]
+    return next((x for x in possible if x and os.path.isfile(x)), None)
+
+
+def usable_models_dir(path):
+    """Devuelve la carpeta de modelos solo si se puede usar (por ejemplo, si la USB está conectada)."""
+    path = (path or "").strip()
+    if not path:
+        return ""
+    drive = os.path.splitdrive(path)[0]
+    if drive and not os.path.exists(drive + os.sep):
+        return ""
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError:
+        return ""
+    return path
+
+
+def scan_model_locations():
+    """Busca almacenes Ollama conocidos en unidades locales/removibles sin copiar datos."""
+    candidates = []
+    app = config.app_dir()
+    candidates.extend([app / "models", app / "ollama" / "models", app.parent / "models"])
+    if os.name == "nt":
+        import string
+        for letter in string.ascii_uppercase:
+            root = Path(f"{letter}:\\")
+            if not root.exists():
+                continue
+            candidates.extend([
+                root / ".ollama" / "models",
+                root / "OllamaModels",
+                root / "AVI" / "models",
+                root / "A.V.I" / "models",
+            ])
+    else:
+        candidates.extend([Path.home() / ".ollama" / "models", Path("/mnt")])
+    found, seen = [], set()
+    for folder in candidates:
+        try:
+            folder = folder.resolve()
+            if folder in seen or not (folder / "manifests").is_dir() or not (folder / "blobs").is_dir():
+                continue
+            seen.add(folder)
+            found.append({"path": str(folder), "models": _models_in_store(folder)})
+        except OSError:
+            continue
+    return found
+
+
+def _models_in_store(folder):
+    names = []
+    manifests = Path(folder) / "manifests"
+    try:
+        for path in manifests.rglob("*"):
+            if path.is_file():
+                # Estructura: manifests/registry.ollama.ai/library/qwen2.5/3b
+                parts = path.relative_to(manifests).parts
+                if len(parts) >= 3:
+                    names.append(":".join((parts[-2], parts[-1])))
+    except OSError:
+        pass
+    return sorted(set(names))
+
+
+def stop_ollama():
+    """Detiene únicamente el proceso ollama serve que inició esta instancia de AVI."""
+    global _ollama_process, _ollama_models_active
+    with _ollama_process_lock:
+        process = _ollama_process
+        if process is None:
+            return False
+        try:
+            if process.poll() is None:
+                if os.name == "nt":
+                    # /T termina solo el árbol de este PID, no todos los ollama.exe del equipo.
+                    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                    subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                                   creationflags=flags, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=10)
+                else:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+            try:
+                process.wait(timeout=3)
+            except Exception:
+                pass
+        finally:
+            _ollama_process = None
+            _ollama_models_active = ""
+        return True
+
+
+def start_ollama_background(models_dir=None, restart=False):
+    """Inicia Ollama en segundo plano y registra el PID para detener solo lo propio."""
+    global _ollama_process, _ollama_models_active
+    try:
+        with _ollama_process_lock:
+            if restart and _ollama_process is not None:
+                stop_ollama()
+            if ollama_running():
+                # No reclamamos ni detenemos servidores que AVI no haya iniciado.
+                return True, "Ya hay un servidor Ollama activo; AVI no lo administrará ni lo cerrará."
+            executable = find_ollama()
+            if not executable:
+                return False, "No encontré Ollama. Puedes instalarlo o usar el ejecutable portátil junto a AVI."
+            chosen = config.get_models_dir() if models_dir is None else models_dir
+            if not chosen:
+                app = config.app_dir()
+                for candidate in (app / "models", app.parent / "models"):
+                    if (candidate / "blobs").is_dir() and (candidate / "manifests").is_dir():
+                        chosen = str(candidate)
+                        break
+            usable = usable_models_dir(chosen)
+            env = os.environ.copy()
+            if usable:
+                env["OLLAMA_MODELS"] = usable
+                _ollama_models_active = usable
+            else:
+                env.pop("OLLAMA_MODELS", None)
+                _ollama_models_active = ""
+            # Servidor y cliente usan el mismo puerto. En USB se reserva 11435
+            # para no apropiarse del Ollama instalado previamente en Windows.
+            host = config.get_ollama_host()
+            env["OLLAMA_HOST"] = host.replace("http://", "").replace("https://", "")
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            _ollama_process = subprocess.Popen(
+                [executable, "serve"], stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=flags, close_fds=True, env=env,
+            )
+            for _ in range(30):
+                time.sleep(0.3)
+                if _ollama_process.poll() is not None:
+                    code = _ollama_process.returncode
+                    _ollama_process = None
+                    return False, f"Ollama terminó durante el inicio (código {code})."
+                if ollama_running():
+                    return True, (
+                        f"Ollama iniciado desde: {executable} | "
+                        f"Modelos: {usable or 'ruta predeterminada de Ollama'}"
+                    )
+            stop_ollama()
+            return False, f"Ollama no respondió a tiempo en {config.get_ollama_host()}. Comprueba si ese puerto está ocupado."
     except Exception as error:
         return False, f"No pude iniciar Ollama en segundo plano: {error}"
 

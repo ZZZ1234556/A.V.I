@@ -9,15 +9,23 @@ import platform
 import shutil
 import subprocess
 import urllib.parse
+import re
+import socket
+import time
+import json
+from pathlib import Path
 
 import httpx
-from PySide6.QtCore import Qt, QProcess, QThread, Signal, QTimer
+from PySide6.QtCore import Qt, QProcess, QProcessEnvironment, QStorageInfo, QThread, Signal, QTimer
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QListWidget,
     QListWidgetItem, QPlainTextEdit, QMessageBox, QTabWidget, QGroupBox,
-    QFormLayout, QProgressBar, QLineEdit, QComboBox, QSplitter
+    QFormLayout, QProgressBar, QLineEdit, QComboBox, QSplitter, QFileDialog,
+    QScrollArea, QFrame
 )
 
+import config
+import ollama_runtime
 import providers
 
 OLLAMA_LIBRARY = "https://ollama.com/library"
@@ -38,39 +46,154 @@ def _human_size(value):
         value /= 1024
 
 
-def hardware_report():
-    """Lee RAM, CPU y GPU; los requisitos de modelos se tratan como estimaciones."""
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+_HW_CACHE = None
+
+
+def _run_quiet(cmd, timeout=6):
+    """Ejecuta un comando de Windows sin que parpadee una ventana negra."""
+    return subprocess.check_output(
+        cmd, stderr=subprocess.DEVNULL, text=True, timeout=timeout, creationflags=_NO_WINDOW
+    )
+
+
+def _powershell(script):
+    return _run_quiet(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], timeout=8)
+
+
+def hardware_report(force=False):
+    """Lee RAM, CPU y GPU; los requisitos de modelos se tratan como estimaciones.
+
+    El resultado se guarda: la segunda vez que abres Configuración es instantáneo.
+    """
+    global _HW_CACHE
+    if _HW_CACHE and not force:
+        return _HW_CACHE
     ram_gb = 0.0
     try:
         import psutil
         ram_gb = psutil.virtual_memory().total / (1024 ** 3)
     except Exception:
-        try:
-            if os.name == "nt":
-                out = subprocess.check_output(
-                    ["wmic", "computersystem", "get", "TotalPhysicalMemory", "/value"],
-                    stderr=subprocess.DEVNULL, text=True, timeout=5
-                )
-                value = next((x.split("=", 1)[1] for x in out.splitlines()
-                              if x.startswith("TotalPhysicalMemory=")), "")
-                ram_gb = int(value) / (1024 ** 3) if value else 0
-        except Exception:
-            pass
+        if os.name == "nt":
+            try:
+                out = _powershell("(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory")
+                ram_gb = int(out.strip()) / (1024 ** 3)
+            except Exception:
+                try:
+                    out = _run_quiet(["wmic", "computersystem", "get", "TotalPhysicalMemory", "/value"], 5)
+                    value = next((x.split("=", 1)[1] for x in out.splitlines()
+                                  if x.startswith("TotalPhysicalMemory=")), "")
+                    ram_gb = int(value) / (1024 ** 3) if value else 0
+                except Exception:
+                    pass
     cpu = platform.processor() or platform.machine() or "No identificado"
     cores = os.cpu_count() or 0
     gpu = "No identificada automáticamente"
     if os.name == "nt":
+        names = []
         try:
-            out = subprocess.check_output(
-                ["wmic", "path", "win32_VideoController", "get", "name"],
-                stderr=subprocess.DEVNULL, text=True, timeout=6
-            )
-            names = [x.strip() for x in out.splitlines()[1:] if x.strip()]
-            if names:
-                gpu = ", ".join(names)
+            out = _powershell("(Get-CimInstance Win32_VideoController).Name")
+            names = [x.strip() for x in out.splitlines() if x.strip()]
         except Exception:
-            pass
-    return {"ram": ram_gb, "cpu": cpu, "cores": cores, "gpu": gpu}
+            try:
+                out = _run_quiet(["wmic", "path", "win32_VideoController", "get", "name"], 6)
+                names = [x.strip() for x in out.splitlines()[1:] if x.strip()]
+            except Exception:
+                pass
+        if names:
+            gpu = ", ".join(names)
+    _HW_CACHE = {"ram": ram_gb, "cpu": cpu, "cores": cores, "gpu": gpu}
+    return _HW_CACHE
+
+
+# ---------- Hilos de fondo: nada pesado se hace en la ventana ----------
+_ACTIVE_JOBS = set()
+
+
+class _Job(QThread):
+    """Ejecuta una función en segundo plano y avisa con el resultado (o la excepción)."""
+    done = Signal(object)
+
+    def __init__(self, fn):
+        super().__init__(None)  # sin padre: si cierras Configuración a mitad, no se rompe
+        self._fn = fn
+        _ACTIVE_JOBS.add(self)
+        self.finished.connect(lambda: _ACTIVE_JOBS.discard(self))
+
+    def run(self):
+        try:
+            self.done.emit(self._fn())
+        except Exception as exc:  # noqa: BLE001
+            self.done.emit(exc)
+
+
+# ---------- Dispositivos de almacenamiento (disco del PC, USB, discos externos) ----------
+def _drive_kind(root):
+    if os.name != "nt":
+        return "Disco"
+    try:
+        import ctypes
+        kind = ctypes.windll.kernel32.GetDriveTypeW(root)
+    except Exception:
+        return "Dispositivo"
+    return {2: "USB / extraíble", 3: "Disco del PC", 4: "Unidad de red", 5: "CD/DVD"}.get(kind, "Dispositivo")
+
+
+def list_destinations():
+    """Unidades donde se pueden guardar modelos, con espacio libre."""
+    found = []
+    for vol in QStorageInfo.mountedVolumes():
+        try:
+            if not (vol.isValid() and vol.isReady()) or vol.isReadOnly():
+                continue
+            root = vol.rootPath()
+            if os.name != "nt" and not bytes(vol.device()).startswith(b"/dev/"):
+                continue  # fuera de Windows se ignoran los sistemas virtuales
+            kind = _drive_kind(root)
+            if kind == "CD/DVD":
+                continue
+            found.append({
+                "root": root, "name": vol.name() or "", "kind": kind,
+                "free": vol.bytesAvailable(), "total": vol.bytesTotal(),
+            })
+        except Exception:
+            continue
+    return found
+
+
+def models_folder_for(root):
+    """Dentro de cada unidad, AVI propone la carpeta A.V.I\\models."""
+    return os.path.join(root, "A.V.I", "models")
+
+
+def _verify_downloaded_model(folder, model):
+    """Verifica manifiesto y todos los blobs en el almacén elegido."""
+    if not folder or not model:
+        return "No se pudo identificar el destino o el modelo descargado."
+    model_name, separator, tag = model.rpartition(":")
+    if not separator:
+        model_name, tag = model, "latest"
+    parts = [p for p in model_name.split("/") if p]
+    if len(parts) == 1:
+        relative = Path("registry.ollama.ai") / "library" / parts[0]
+    elif len(parts) == 2:
+        relative = Path("registry.ollama.ai") / parts[0] / parts[1]
+    else:
+        relative = Path(*parts)  # p. ej. hf.co/usuario/modelo
+    manifest = Path(folder) / "manifests" / relative / tag
+    if not manifest.is_file():
+        return f"No encontré el manifiesto de {model} en {folder}."
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        digests = [data.get("config", {}).get("digest", "")]
+        digests.extend(layer.get("digest", "") for layer in data.get("layers", []))
+        missing = [digest for digest in digests if digest and not
+                   (Path(folder) / "blobs" / digest.replace(":", "-")).is_file()]
+    except (OSError, ValueError, AttributeError) as error:
+        return f"No pude validar los archivos del modelo: {error}"
+    if missing:
+        return "Faltan archivos del modelo en el destino: " + ", ".join(missing[:3])
+    return ""
 
 
 class CatalogWorker(QThread):
@@ -104,6 +227,8 @@ class CatalogWorker(QThread):
 
 
 class IntelligenceCenter(QWidget):
+    status_signal = Signal(str)  # progreso que llega desde hilos de fondo
+
     """Panel QWidget: se incrusta en la ventana principal de Configuración."""
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -113,12 +238,28 @@ class IntelligenceCenter(QWidget):
         self._worker = None
         self._pending_detail = ""
         self.process = QProcess(self)
+        self._download_server = None
+        self._download_host = ""
+        self._download_destination = ""
+        self._download_model_name = ""
         self.process.readyReadStandardOutput.connect(self._read_output)
         self.process.readyReadStandardError.connect(self._read_output)
         self.process.finished.connect(self._download_finished)
+        self.status_signal.connect(lambda text: self.download_status.setText(text))
+        self._tag_bytes = {}
+        self._dest_ready = False
+        self._jobs_busy = set()
         self._build_ui()
+        # La ventana aparece primero; lo pesado (PC, servidores, catálogo, unidades) va después, en segundo plano
+        QTimer.singleShot(0, self._startup)
+        self._drive_timer = QTimer(self)
+        self._drive_timer.timeout.connect(self._tick_destinations)
+        self._drive_timer.start(4000)  # detecta una USB recién conectada
+
+    def _startup(self):
         self.scan_hardware()
         self.refresh_installed()
+        self.refresh_destinations()
         self.load_catalog()
 
     def _build_ui(self):
@@ -127,7 +268,7 @@ class IntelligenceCenter(QWidget):
         header = QHBoxLayout()
         title_col = QVBoxLayout()
         title = QLabel("BIBLIOTECA DE MODELOS OLLAMA")
-        title.setStyleSheet("font-size:19px;font-weight:700;color:#67D9FF;")
+        title.setStyleSheet("font-size:15px;font-weight:700;color:#67D9FF;")
         subtitle = QLabel("Explora modelos, revisa tu PC y descarga desde aquí sin salir de Configuración.")
         subtitle.setStyleSheet("color:#91B8CC;")
         subtitle.setWordWrap(True)
@@ -217,11 +358,39 @@ class IntelligenceCenter(QWidget):
         self.model_info = QLabel("Aquí aparecerán la descripción, capacidades, tamaños y variantes disponibles.")
         self.model_info.setWordWrap(True)
         self.model_info.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.model_info.setMinimumHeight(110)
         right.addWidget(self.model_info, 1)
         right.addWidget(QLabel("Versión / tamaño para descargar"))
         self.tag_box = QComboBox()
         self.tag_box.setEnabled(False)
         right.addWidget(self.tag_box)
+        right.addWidget(QLabel("Guardar el modelo en"))
+        dest_row = QHBoxLayout()
+        dest_row.addWidget(QLabel("Dispositivo"))
+        self.device_box = QComboBox()
+        self.device_box.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.device_box.setMinimumContentsLength(18)
+        self.device_box.currentIndexChanged.connect(self._device_changed)
+        dest_row.addWidget(self.device_box, 1)
+        rescan = QPushButton("↻")
+        rescan.setFixedWidth(40)
+        rescan.setToolTip("Volver a buscar USB y discos")
+        rescan.clicked.connect(self.refresh_destinations)
+        dest_row.addWidget(rescan)
+        right.addLayout(dest_row)
+        folder_row = QHBoxLayout()
+        folder_row.addWidget(QLabel("Carpeta"))
+        self.dest_path_input = QLineEdit()
+        self.dest_path_input.setPlaceholderText(r"Ej. D:\A.V.I\models")
+        folder_row.addWidget(self.dest_path_input, 1)
+        other = QPushButton("Explorar…")
+        other.clicked.connect(self.choose_folder)
+        folder_row.addWidget(other)
+        right.addLayout(folder_row)
+        self.dest_note = QLabel("Si guardas el modelo en una USB, AVI solo podrá usarlo mientras esa USB esté conectada.")
+        self.dest_note.setWordWrap(True)
+        self.dest_note.setStyleSheet("color:#8FB4C8;font-size:11px;")
+        right.addWidget(self.dest_note)
         self.download_button = QPushButton("Descargar modelo seleccionado")
         self.download_button.clicked.connect(self.download_selected)
         self.download_button.setEnabled(False)
@@ -230,7 +399,16 @@ class IntelligenceCenter(QWidget):
         self.open_library_button.clicked.connect(self.open_model_page)
         self.open_library_button.setEnabled(False)
         right.addWidget(self.open_library_button)
-        splitter.addWidget(detail_panel)
+        scroll = QScrollArea()  # si la ventana es chica, el panel se desplaza en vez de apretarse
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("QScrollArea { background: transparent; }")
+        scroll.viewport().setAutoFillBackground(False)
+        detail_panel.setObjectName("detailPanel")
+        detail_panel.setStyleSheet("#detailPanel { background: transparent; }")
+        scroll.setWidget(detail_panel)
+        splitter.addWidget(scroll)
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 2)
         layout.addWidget(splitter, 1)
@@ -272,7 +450,9 @@ class IntelligenceCenter(QWidget):
         self.catalog_status.setText("Buscando modelos…")
         self.search_button.setEnabled(False)
         self.reload_button.setEnabled(False)
-        self._worker = CatalogWorker("list", query, self)
+        self._worker = CatalogWorker("list", query)
+        _ACTIVE_JOBS.add(self._worker)
+        self._worker.finished.connect(lambda w=self._worker: _ACTIVE_JOBS.discard(w))
         self._worker.completed.connect(self._catalog_result)
         self._worker.start()
 
@@ -355,7 +535,9 @@ class IntelligenceCenter(QWidget):
             self._pending_detail = name
             QTimer.singleShot(120, self._start_pending_detail)
             return
-        self._worker = CatalogWorker("detail", name, self)
+        self._worker = CatalogWorker("detail", name)
+        _ACTIVE_JOBS.add(self._worker)
+        self._worker.finished.connect(lambda w=self._worker: _ACTIVE_JOBS.discard(w))
         self._worker.completed.connect(self._catalog_result)
         self._worker.start()
 
@@ -377,9 +559,11 @@ class IntelligenceCenter(QWidget):
             return
         tags = detail.get("tag_details") or []
         self.tag_box.clear()
+        self._tag_bytes = {}
         if tags:
             for tag in tags:
                 tag_name = tag.get("tag", "latest")
+                self._tag_bytes[tag_name] = tag.get("size_bytes") or tag.get("size_bytes_max") or 0
                 size = _human_size(tag.get("size_bytes") or tag.get("size_bytes_max"))
                 context = tag.get("context")
                 label = f"{tag_name}  ·  {size}" + (f"  ·  contexto {context}" if context else "")
@@ -397,7 +581,30 @@ class IntelligenceCenter(QWidget):
             webbrowser.open(self._selected_model.get("url") or f"{OLLAMA_LIBRARY}/{self._selected_model.get('name', '')}")
 
     def scan_hardware(self):
-        info = hardware_report()
+        self.ram_label.setText("Analizando…")
+        self._run_job("hw", lambda: hardware_report(force=False), self._apply_hardware)
+
+    def _run_job(self, key, fn, callback):
+        if key in self._jobs_busy:
+            return
+        self._jobs_busy.add(key)
+        job = _Job(fn)
+
+        def finished(result, key=key, callback=callback):
+            try:
+                self._jobs_busy.discard(key)
+                callback(result)
+            except RuntimeError:
+                pass  # se cerró Configuración antes de que terminara
+
+        job.done.connect(finished)
+        job.start()
+
+    def _apply_hardware(self, info):
+        if isinstance(info, Exception):
+            self.ram_label.setText("No disponible")
+            self.recommendation.setText(f"No pude analizar el equipo: {info}")
+            return
         ram = info["ram"]
         self.ram_label.setText(f"{ram:.1f} GB" if ram else "No disponible")
         self.cpu_label.setText(info["cpu"])
@@ -417,17 +624,94 @@ class IntelligenceCenter(QWidget):
         self.recommendation.setText(recommendation + "\n\nSon orientaciones, no una garantía de velocidad ni compatibilidad.")
 
     def refresh_installed(self):
+        self.installed_label.setText("Buscando servidores locales…")
+        self._run_job("installed", providers.discover_local_servers, self._apply_installed)
+
+    def _apply_installed(self, servers):
+        if isinstance(servers, Exception):
+            self.installed_label.setText(f"No se pudo consultar el servidor local: {servers}")
+        elif servers:
+            lines = [f"{x['type']} ({x['host']}): " + (", ".join(x["models"]) or "sin modelos") for x in servers]
+            self.installed_label.setText("Servidores y modelos detectados:\n" + "\n".join(lines))
+        else:
+            self.installed_label.setText("No detecté servidores/modelos locales activos.")
+
+    # ---------- Dónde guardar el modelo ----------
+    def _tick_destinations(self):
+        if self.isVisible():  # solo busca mientras miras esta pestaña
+            self.refresh_destinations()
+
+    def refresh_destinations(self):
+        self._run_job("drives", list_destinations, self._apply_destinations)
+
+    def _apply_destinations(self, drives):
+        if isinstance(drives, Exception):
+            drives = []
+        keep = self.dest_path_input.text().strip() if self._dest_ready else config.get_models_dir()
+        self._dest_ready = True
+        self.device_box.blockSignals(True)
+        self.device_box.clear()
+        for d in drives:
+            root = d["root"]
+            label = f"{root}  {d['name'] + ' · ' if d['name'] else ''}{d['kind']}  · " \
+                    f"{_human_size(d['free'])} libres de {_human_size(d['total'])}"
+            self.device_box.addItem(label, root)
+        if self.device_box.count() == 0:
+            self.device_box.addItem("No hay unidades disponibles", "")
+        wanted_drive = os.path.splitdrive(keep)[0].lower() if keep else ""
+        selected = -1
+        for i in range(self.device_box.count()):
+            root = str(self.device_box.itemData(i) or "")
+            if wanted_drive and os.path.splitdrive(root)[0].lower() == wanted_drive:
+                selected = i
+                break
+        if selected < 0 and self.device_box.count():
+            selected = 0
+        if selected >= 0:
+            self.device_box.setCurrentIndex(selected)
+        self.device_box.blockSignals(False)
+        if keep:
+            self.dest_path_input.setText(keep)
+        elif selected >= 0:
+            self.dest_path_input.setText(models_folder_for(self.device_box.currentData()))
+
+    def _device_changed(self, index):
+        root = str(self.device_box.itemData(index) or "")
+        if root:
+            current = self.dest_path_input.text().strip()
+            if not current or os.path.splitdrive(current)[0].lower() != os.path.splitdrive(root)[0].lower():
+                self.dest_path_input.setText(models_folder_for(root))
+
+    def choose_folder(self):
+        root = str(self.device_box.currentData() or "")
+        current = self.dest_path_input.text().strip()
+        start = current if current and os.path.isdir(current) else (root or os.path.expanduser("~"))
+        folder = QFileDialog.getExistingDirectory(self, "Explora las carpetas del dispositivo", start,
+                                                   QFileDialog.Option.ShowDirsOnly)
+        if not folder:
+            return
+        folder = os.path.normpath(folder)
+        self.dest_path_input.setText(folder)
+        selected_drive = os.path.splitdrive(folder)[0].lower()
+        for index in range(self.device_box.count()):
+            drive = str(self.device_box.itemData(index) or "")
+            if selected_drive and os.path.splitdrive(drive)[0].lower() == selected_drive:
+                self.device_box.blockSignals(True)
+                self.device_box.setCurrentIndex(index)
+                self.device_box.blockSignals(False)
+                break
+
+    def _free_bytes(self, folder):
         try:
-            servers = providers.discover_local_servers()
-            if servers:
-                lines = []
-                for server in servers:
-                    lines.append(f"{server['type']} ({server['host']}): " + ", ".join(server["models"]))
-                self.installed_label.setText("Servidores y modelos detectados:\n" + "\n".join(lines))
-            else:
-                self.installed_label.setText("No detecté servidores/modelos locales activos.")
-        except Exception as exc:
-            self.installed_label.setText(f"No se pudo consultar el servidor local: {exc}")
+            probe = folder or os.path.expanduser("~")
+            while probe and not os.path.exists(probe):
+                parent = os.path.dirname(probe)
+                if parent == probe:
+                    break
+                probe = parent
+            return shutil.disk_usage(probe).free
+        except Exception:
+            return None
 
     def download_selected(self):
         if not self._selected_model:
@@ -435,59 +719,200 @@ class IntelligenceCenter(QWidget):
         model_name = self._selected_model.get("name", "")
         tag = self.tag_box.currentData() or "latest"
         pull_name = model_name if tag == "latest" else f"{model_name}:{tag}"
+        dest = os.path.expandvars(os.path.expanduser(self.dest_path_input.text().strip().strip('"')))
+        if not dest:
+            QMessageBox.warning(self, "Destino del modelo", "Selecciona un dispositivo y una carpeta de destino.")
+            return
+        dest = os.path.abspath(dest)
+        drive = os.path.splitdrive(dest)[0]
+        if drive and not os.path.exists(drive + os.sep):
+            QMessageBox.warning(self, "Unidad no disponible", f"La unidad {drive} no está conectada.")
+            return
+        need = self._tag_bytes.get(tag, 0)
+
+        free = self._free_bytes(dest)
+        if need and free is not None and free < need * 1.1:
+            QMessageBox.warning(
+                self, "No hay espacio suficiente",
+                f"{pull_name} necesita unos {_human_size(need)} y ahí solo hay {_human_size(free)} libres.\n"
+                "Elige otro dispositivo o una versión más pequeña del modelo."
+            )
+            return
+        place = dest
+        extra = "\n\nAVI iniciará un servidor temporal aislado para guardar el modelo exactamente en esa carpeta, sin cambiar el Ollama de Windows."
         answer = QMessageBox.question(
             self, "Confirmar descarga",
-            f"¿Quieres descargar {pull_name} en este PC?\n\n"
-            "La descarga puede ocupar varios GB y depende de tu conexión.",
+            f"¿Quieres descargar {pull_name}?\n\nSe guardará en: {place}\n"
+            "La descarga puede ocupar varios GB y depende de tu conexión." + extra,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
-        executable = shutil.which("ollama")
-        if not executable:
-            candidates = [
-                os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Ollama", "ollama.exe"),
-                os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Ollama", "ollama.exe")
-            ]
-            executable = next((path for path in candidates if path and os.path.isfile(path)), None)
-        if not executable:
-            QMessageBox.warning(self, "Ollama no encontrado", "Instala Ollama desde https://ollama.com/download y vuelve a intentarlo.")
-            return
-        if self.process.state() != QProcess.ProcessState.NotRunning:
+        if self.process.state() != QProcess.ProcessState.NotRunning or "prepare" in self._jobs_busy:
             QMessageBox.information(self, "Descarga en curso", "Espera a que termine la descarga actual.")
             return
-        ok, message = providers.start_ollama_background()
-        if not ok:
-            QMessageBox.warning(self, "No se pudo iniciar Ollama", message)
-            return
+
         self.tabs.setCurrentIndex(2)
-        self.terminal.appendPlainText(f"\n> ollama pull {pull_name}\n")
-        self.download_status.setText(f"Descargando {pull_name}…")
+        self.download_button.setEnabled(False)
         self.progress.show()
-        self.stop_button.setEnabled(True)
-        self.process.start(executable, ["pull", pull_name])
+        self.download_status.setText("Preparando Ollama…")
+        self.terminal.appendPlainText(f"\n[A.V.I.] Destino: {place}")
+
+        def prepare(install_runtime=False):
+            executable = providers.find_ollama()
+            # Se comprueba aquí (en segundo plano): en una USB lenta tardaría y congelaría la ventana
+            if not ollama_runtime.is_usable(executable):
+                if not install_runtime:
+                    return "need_runtime"
+                executable = ollama_runtime.install_latest(self.status_signal.emit)
+            folder = providers.usable_models_dir(dest)
+            if not folder:
+                return False, "No pude usar esa carpeta. ¿La unidad sigue conectada?"
+            config.update(ollama_models_dir=folder)
+            # Cada descarga usa un servidor Ollama aislado, con OLLAMA_MODELS
+            # y OLLAMA_HOST propios. No depende del servicio de Windows en 11434.
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+            host = f"http://127.0.0.1:{port}"
+            env = os.environ.copy()
+            env["OLLAMA_MODELS"] = folder
+            env["OLLAMA_HOST"] = f"127.0.0.1:{port}"
+            server = subprocess.Popen(
+                [executable, "serve"], stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=_NO_WINDOW, close_fds=True, env=env,
+            )
+            ready_server = False
+            for _ in range(60):
+                if server.poll() is not None:
+                    return False, f"El servidor temporal de Ollama terminó (código {server.returncode})."
+                try:
+                    response = httpx.get(host + "/api/tags", timeout=1.0)
+                    if response.status_code == 200:
+                        ready_server = True
+                        break
+                except httpx.HTTPError:
+                    pass
+                time.sleep(0.5)
+            if not ready_server:
+                try:
+                    if os.name == "nt":
+                        subprocess.run(["taskkill", "/PID", str(server.pid), "/T", "/F"],
+                                       creationflags=_NO_WINDOW, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, timeout=8)
+                    else:
+                        server.terminate()
+                except Exception:
+                    pass
+                return False, "Ollama no respondió en el puerto temporal de descarga."
+            return True, "Servidor temporal listo.", server, host, folder, executable
+
+        def ready(result, pull_name=pull_name):
+            if result == "need_runtime":
+                answer = QMessageBox.question(
+                    self, "Faltan componentes de Ollama",
+                    "AVI necesita Ollama y sus bibliotecas para descargar y ejecutar modelos locales.\n\n"
+                    "¿Quieres descargar e instalar ahora el paquete oficial de Ollama desde GitHub?\n"
+                    "Puede ocupar más de 1 GB. Se instalará dentro de AVI y no modificará otras instalaciones de Ollama.",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.Yes
+                )
+                if answer == QMessageBox.StandardButton.Yes:
+                    self.download_status.setText("Preparando la instalación de Ollama…")
+                    self._run_job("prepare", lambda: prepare(True), ready)
+                else:
+                    self.download_button.setEnabled(True)
+                    self.progress.hide()
+                    self.download_status.setText("Instalación cancelada. No se descargó el modelo.")
+                return
+            if isinstance(result, Exception):
+                result = (False, str(result))
+            if not result or not result[0]:
+                self.download_button.setEnabled(True)
+                self.progress.hide()
+                self.download_status.setText("No se pudo preparar Ollama.")
+                QMessageBox.warning(self, "No se pudo iniciar Ollama", result[1] if result else "Error desconocido")
+                return
+            _ok, message, server, host, folder, executable = result
+            self._download_server = server
+            self._download_host = host
+            self._download_destination = folder
+            self._download_model_name = pull_name
+            self.terminal.appendPlainText(f"\n[A.V.I.] {message}\n> ollama pull {pull_name}\n")
+            self.download_status.setText(f"Descargando {pull_name} en {folder}…")
+            self.stop_button.setEnabled(True)
+            process_env = QProcessEnvironment.systemEnvironment()
+            process_env.insert("OLLAMA_HOST", host.replace("http://", ""))
+            process_env.insert("OLLAMA_MODELS", folder)
+            self.process.setProcessEnvironment(process_env)
+            self.process.start(executable, ["pull", pull_name])
+
+        self._run_job("prepare", prepare, ready)
 
     def _read_output(self):
         data = bytes(self.process.readAllStandardOutput()).decode(errors="replace")
         data += bytes(self.process.readAllStandardError()).decode(errors="replace")
+        data = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", data)
         if data:
             self.terminal.insertPlainText(data)
             self.terminal.ensureCursorVisible()
+
+    def _stop_temporary_server(self):
+        server = self._download_server
+        self._download_server = None
+        self._download_host = ""
+        if server is not None and server.poll() is None:
+            try:
+                if os.name == "nt":
+                    subprocess.run(["taskkill", "/PID", str(server.pid), "/T", "/F"],
+                                   creationflags=_NO_WINDOW, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=10)
+                else:
+                    server.terminate()
+                server.wait(timeout=5)
+            except Exception:
+                try:
+                    server.kill()
+                except Exception:
+                    pass
 
     def _download_finished(self, code, status):
         self._read_output()
         self.progress.hide()
         self.stop_button.setEnabled(False)
+        destination = self._download_destination
+        self._stop_temporary_server()
+        self.download_button.setEnabled(True)
         if code == 0:
-            self.download_status.setText("Descarga completada correctamente.")
-            self.terminal.appendPlainText("\n[A.V.I.] Descarga completada.\n")
-            self.refresh_installed()
+            # No confiar solo en el código de salida: validar manifiesto y blobs
+            # dentro de la carpeta seleccionada antes de confirmar al usuario.
+            requested = self._download_model_name
+            verification_error = _verify_downloaded_model(destination, requested)
+            if verification_error:
+                self.download_status.setText("La descarga no quedó verificada en el destino seleccionado.")
+                self.terminal.appendPlainText("\n[A.V.I.] ERROR: " + verification_error + "\n")
+                QMessageBox.warning(self, "Descarga no verificada", verification_error)
+            else:
+                self.download_status.setText("Descarga completada y verificada en el dispositivo seleccionado.")
+                self.terminal.appendPlainText(f"\n[A.V.I.] Descarga completada y verificada en: {destination}\n")
+                self.refresh_installed()
         else:
             self.download_status.setText(f"La descarga terminó con código {code}. Revisa la terminal.")
             self.terminal.appendPlainText(f"\n[A.V.I.] Proceso terminado: código {code}\n")
 
+
+    def busy_state(self):
+        """'prepare' (instalando/arrancando), 'download' (bajando) o None."""
+        if "prepare" in self._jobs_busy:
+            return "prepare"
+        if self.process.state() != QProcess.ProcessState.NotRunning:
+            return "download"
+        return None
+
     def stop_download(self):
         if self.process.state() != QProcess.ProcessState.NotRunning:
             self.process.kill()
+            self._stop_temporary_server()
             self.download_status.setText("Descarga detenida por el usuario.")

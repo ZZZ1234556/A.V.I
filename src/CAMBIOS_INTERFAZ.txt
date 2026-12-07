@@ -1,0 +1,15 @@
+A.V.I. - Interfaz rectangular superior con modo compacto
+
+Cambios aplicados en interface.py:
+- Ventana rectangular flotante centrada en la parte superior.
+- Barra superior con identidad A.V.I., estado, configuración y sonido.
+- Navegación Inicio, Chat y Nueva conversación.
+- Avatar animado y botón de micrófono en el panel principal.
+- El campo de escritura inicia oculto y aparece al pulsar Chat.
+- A los 5 segundos, si no hay una tarea activa y el chat está cerrado, el panel se contrae y queda el avatar compacto.
+- Al pulsar el avatar compacto, vuelve a expandirse.
+- Se mantienen las conexiones existentes con assistant.py, providers.py, voice.py, mic.py, settings_dialog.py y el resto del proyecto.
+
+Validación realizada:
+- Todos los archivos Python pasaron python -m py_compile.
+- No se pudo ejecutar la prueba visual de Qt en este entorno porque PySide6 no está instalado aquí. Debe probarse en Windows con el entorno virtual del proyecto.
